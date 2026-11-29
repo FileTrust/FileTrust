@@ -32,6 +32,8 @@ interface IStakingManager {
     function slash(address guardian, uint256 amount) external;
     function slashGuardianPenalty(address guardian, uint256 amount, address reporter) external returns (uint256);
     function maxGuardianPenaltyWei() external view returns (uint256);
+    function vkDisputeBasis(address vk) external view returns (uint256, uint256, address);
+    function slashForVKDispute(address vk, uint256 amount, address recipient) external returns (uint256, bool);
 }
 
 /**
@@ -777,6 +779,32 @@ contract ReputationManager is FileTrustOwnable {
         uint32  repPenalty,
         uint8   violationLevel
     ) external onlyAuthorizedProtocol {
+        _recordVKDispute(vk, repPenalty, violationLevel);
+        _checkVKSeriousPenalty(vk, _vkStats[vk]);
+    }
+
+    /// @notice Keyed VK-dispute path. Numeric reputation and its monetary
+    /// consequence remain one atomic callback; refused payment becomes funded
+    /// credit, never an unsecured charge against a future deposit.
+    function recordVKDisputePenaltyFor(address vk, uint32 points, uint8 level, bytes32 eventId)
+        external onlyAuthorizedProtocol returns (bool credited)
+    {
+        if (!_firstCharge(vk, eventId)) return false;
+        _recordVKDispute(vk, points, level);
+        VKStats storage stats = _vkStats[vk];
+        if (stats.penaltyPoints >= seriousPenaltyThreshold) {
+            emit VKSeriousPenaltyTriggered(vk, stats.penaltyPoints, uint64(block.timestamp));
+            uint256 amount = _takeNewPoints(vk, stats.penaltyPoints, vkPointsSlashed);
+            if (stakingManager != address(0) && amount > 0) {
+                (uint256 stake, , address recipient) = IStakingManager(stakingManager).vkDisputeBasis(vk);
+                if (stake > 0) {
+                    (, credited) = IStakingManager(stakingManager).slashForVKDispute(vk, amount, recipient);
+                }
+            }
+        }
+    }
+
+    function _recordVKDispute(address vk, uint32 repPenalty, uint8 violationLevel) private {
         VKStats storage stats = _vkStats[vk];
         _initializeVKIfNeeded(stats);
 
@@ -796,7 +824,6 @@ contract ReputationManager is FileTrustOwnable {
             uint64(block.timestamp)
         );
 
-        _checkVKSeriousPenalty(vk, stats);
     }
 
     /// @notice Record a successful partition proof for a VaultKeeper (+rep).

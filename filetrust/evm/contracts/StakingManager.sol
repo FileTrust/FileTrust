@@ -68,6 +68,22 @@ contract StakingManager is FileTrustOwnable {
     ///         that one is revoked.
     bool public dkgAttemptEscrowBound;
 
+    // VK-dispute payouts only. These funds have already left stakeOf and
+    // cannot be withdrawn as stake or charged by another penalty.
+    mapping(address => uint256) public vkDisputeCredit;
+    uint256 public vkDisputeCreditLiability;
+    bool private _vkDisputePaying;
+
+    event VKDisputeCreditFunded(address indexed recipient, uint256 amount);
+    event VKDisputeCreditPaid(address indexed recipient, uint256 amount);
+
+    modifier vkDisputePayment() {
+        require(!_vkDisputePaying, "StakingManager: payout in progress");
+        _vkDisputePaying = true;
+        _;
+        _vkDisputePaying = false;
+    }
+
     /// @notice Share of a Guardian penalty paid to an independent reporter, in basis points;
     ///         the treasury gets the rest.
     uint256 public constant REPORTER_SHARE_BPS = 1_000;
@@ -321,6 +337,83 @@ contract StakingManager is FileTrustOwnable {
         PayoutLib.send(recipient, slashAmount);
 
         emit StakeSlashed(guardian, slashAmount, stakeOf[guardian], recipient);
+    }
+
+    /// @dev One assessment read, with the original treasury, for the dispute caller.
+    function vkDisputeBasis(address vk) external view returns (uint256, uint256, address) {
+        return (stakeOf[vk], minStake, treasury);
+    }
+
+    /// @notice Authorized VK-dispute charge. The caller authenticates the original
+    /// recipient as it does for slashTo; withdrawal cannot substitute another one.
+    /// Existing non-VK slash/slashTo semantics are deliberately unchanged.
+    function slashForVKDispute(address vk, uint256 amount, address recipient)
+        external onlyAuthorizedSlasher vkDisputePayment returns (uint256 taken, bool credited)
+    {
+        require(amount > 0 && recipient != address(0), "StakingManager: invalid dispute payout");
+        require(stakeOf[vk] > 0, "StakingManager: no stake to slash");
+        return _fundVKDispute(vk, amount, recipient);
+    }
+
+    /// @notice Assess and fund the two original-event financial actions once.
+    /// No external recipient can revert either deduction: refusal becomes credit.
+    /// Returns four-bit direct/compensation states matching the dispute protocol.
+    function assessVKDispute(address vk, uint256 bps, uint256 compBps, address depositor)
+        external onlyAuthorizedSlasher vkDisputePayment returns (
+            uint32 states, uint256 direct, uint256 compensation, uint256 minimum, bytes32 basis
+        )
+    {
+        minimum = minStake;
+        address originalTreasury = treasury;
+        uint256 originalStake = stakeOf[vk];
+        basis = keccak256(abi.encode(originalStake, minimum, originalTreasury));
+        uint8 directState;
+        (direct, directState) = _assessVKPayment(vk, minimum > 0 ? minimum : originalStake, bps, originalTreasury);
+        states = directState;
+        if (depositor != address(0) && compBps > 0) {
+            uint8 compState;
+            (compensation, compState) = _assessVKPayment(vk, minimum, compBps, depositor);
+            states |= uint32(compState) << 4;
+        }
+    }
+
+    function _assessVKPayment(address vk, uint256 base, uint256 bps, address recipient)
+        private returns (uint256 amount, uint8 state)
+    {
+        // Overflow is an unknown assessment, not a successful zero penalty.
+        if (bps != 0 && base > type(uint256).max / bps) return (0, 6);
+        amount = base * bps / 10000;
+        if (amount > stakeOf[vk]) amount = stakeOf[vk];
+        if (amount == 0) return (0, 3); // Existing zero/capped-stake forgiveness.
+        bool credited;
+        (amount, credited) = _fundVKDispute(vk, amount, recipient);
+        state = credited ? 2 : 1;
+    }
+
+    function _fundVKDispute(address vk, uint256 amount, address recipient)
+        private returns (uint256 taken, bool credited)
+    {
+        taken = amount < stakeOf[vk] ? amount : stakeOf[vk];
+        stakeOf[vk] -= taken;
+        if (lockedStakeOf[vk] > stakeOf[vk]) lockedStakeOf[vk] = stakeOf[vk];
+        credited = !PayoutLib.trySend(recipient, taken);
+        if (credited) {
+            vkDisputeCredit[recipient] += taken;
+            vkDisputeCreditLiability += taken;
+            emit VKDisputeCreditFunded(recipient, taken);
+        }
+        emit StakeSlashed(vk, taken, stakeOf[vk], recipient);
+    }
+
+    /// @notice Anyone may trigger delivery, only to the already credited recipient.
+    /// Failed delivery rolls back the credit deletion; no stake is touched.
+    function withdrawVKDisputeCredit(address recipient) external vkDisputePayment {
+        uint256 amount = vkDisputeCredit[recipient];
+        require(amount > 0, "StakingManager: no dispute credit");
+        vkDisputeCredit[recipient] = 0;
+        vkDisputeCreditLiability -= amount;
+        PayoutLib.send(recipient, amount);
+        emit VKDisputeCreditPaid(recipient, amount);
     }
 
     /// @notice Take a Guardian penalty of `amount` in one step, at most guardianPenaltyCap and
