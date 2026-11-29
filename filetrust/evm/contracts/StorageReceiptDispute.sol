@@ -1207,9 +1207,10 @@ contract StorageReceiptDispute {
             "VK rejected store while admission was declared open"
         );
 
-        if (address(vkEscrow) != address(0)) {
-            try vkEscrow.refundDisputed(paymentCommitment) {} catch {}
-        }
+        // The evidence checks above require this escrow. Like ordinary disputed
+        // settlement, a failed refund must roll back the filed flag and outcome
+        // so the original signed evidence remains available for a later retry.
+        vkEscrow.refundDisputed(paymentCommitment);
 
         _enforceAdmissionPenalty(admDisputeId, vk, doAddress);
     }
