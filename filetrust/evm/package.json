@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "compile": "hardhat compile",
-    "test": "hardhat test",
+    "test": "hardhat --network node test",
     "check:sizes": "node scripts/check_contract_sizes.js",
     "deploy": "hardhat run scripts/deploy_filetrust.js --network filetrustLocal",
     "manifest": "hardhat run scripts/generate_deployment_manifest.js --network filetrustLocal"
