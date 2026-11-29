@@ -35,6 +35,8 @@ interface IStakingManager_W6 {
     function slashTo(address guardian, uint256 amount, address recipient) external;
     function stakeOf(address guardian) external view returns (uint256);
     function minStake() external view returns (uint256);
+    function assessVKDispute(address vk, uint256 bps, uint256 compBps, address depositor) external
+        returns (uint32, uint256, uint256, uint256, bytes32);
 }
 
 /// @dev VKEscrow interface used by StorageReceiptDispute to refund DO on successful dispute.
@@ -58,6 +60,7 @@ interface IVKEscrow_Dispute {
 
 /// @dev ReputationManager records storage-dispute penalties under a dedicated VK function.
 interface IReputationManager_W6 {
+    function recordVKDisputePenaltyFor(address vk, uint32 points, uint8 level, bytes32 eventId) external returns (bool);
     function recordVKDisputePenalty(
         address vk,
         uint32  repPenalty,
@@ -67,6 +70,17 @@ interface IReputationManager_W6 {
 
 /// @dev VaultKeeperRegistry must support enforcer-initiated suspension and deactivation.
 interface IVaultKeeperRegistry_W6 {
+    struct Profile {
+        address vkAddress;
+        uint256 storageFee;
+        uint256 stake;
+        bool active;
+        uint256 registeredAt;
+        uint256 lastHeartbeat;
+        uint64 suspendedUntil;
+        uint32 maxServiceDays;
+    }
+    function getVaultKeeper(address vk) external view returns (Profile memory);
     function isRegisteredVaultKeeper(address vk) external view returns (bool);
     function suspendVaultKeeper(address vkAddress, uint64 until) external;
     function deactivateVaultKeeper(address vkAddress) external;
@@ -334,6 +348,29 @@ contract StorageReceiptDispute {
     mapping(bytes32 => bytes32) public disputeCommitmentHash;
     /// @notice True once a valid dispute's escrow was refunded through settleDisputedEscrow.
     mapping(bytes32 => bool) public disputedEscrowSettled;
+
+    // Five independent four-bit states: direct penalty, admission compensation,
+    // reputation, suspension, deactivation. Credits are funded, not cash delivered.
+    enum EnforcementState { None, Applied, Credited, Skipped, Pending, Blocked, Unassessed, Unfunded, Expired }
+    uint256 private constant MONEY_GAS = 450000;
+    uint256 private constant REPUTATION_GAS = 600000;
+    uint256 private constant RESTRICTION_GAS = 350000;
+    error InsufficientEnforcementGas();
+    struct Enforcement {
+        address vk;
+        uint32 states;
+        uint64 until;
+        IVaultKeeperRegistry_W6 registry;
+        IStakingManager_W6 staking;
+        IReputationManager_W6 reputation;
+        bytes32 context;
+        uint256 directAmount;
+        uint256 compensationAmount;
+        uint32 points;
+    }
+    mapping(bytes32 => Enforcement) private _enforcement;
+    bool private _enforcing;
+    event EnforcementOutcome(bytes32 indexed disputeId, uint32 states);
 
     // ─── Events ───────────────────────────────────────────────────────────────
     event DisputeSubmitted(
@@ -1018,37 +1055,12 @@ contract StorageReceiptDispute {
     ///      storage-failure dispute count (and vice versa).
     ///      Suspension is intentionally NOT applied: deletion failure is treated as
     ///      an administrative lapse, not malicious storage fraud.
-    function _enforceDeletionPenalty(bytes32 delDisputeId, address vk) internal {
-        validDeletionDisputeCount[vk] += 1;
-        uint32 count = validDeletionDisputeCount[vk];
-
-        uint256 slashBps  = count >= delOffenseThreshold_minor
-            ? delSlashBps_minor   : delSlashBps_warning;
-        uint32  repPenalty = count >= delOffenseThreshold_minor
-            ? delRepPenalty_minor : delRepPenalty_warning;
-
-        uint256 slashed = 0;
-        if (address(stakingManager) != address(0)) {
-            uint256 stake = stakingManager.stakeOf(vk);
-            if (stake > 0) {
-                uint256 minS   = stakingManager.minStake();
-                uint256 base   = minS > 0 ? minS : stake;
-                uint256 amount = (base * slashBps) / 10000;
-                if (amount > stake) amount = stake;
-                if (amount > 0) {
-                    try stakingManager.slash(vk, amount) {
-                        slashed = amount;
-                    } catch {}
-                }
-            }
-        }
-
-        if (address(reputationManager) != address(0)) {
-            try reputationManager.recordVKDisputePenalty(vk, repPenalty, VIOLATION_WARNING)
-            {} catch {}
-        }
-
-        emit DeletionEnforcementApplied(delDisputeId, vk, slashed, repPenalty, count);
+    function _enforceDeletionPenalty(bytes32 id, address vk) internal {
+        uint32 count = ++validDeletionDisputeCount[vk];
+        uint256 bps = count >= delOffenseThreshold_minor ? delSlashBps_minor : delSlashBps_warning;
+        uint32 points = count >= delOffenseThreshold_minor ? delRepPenalty_minor : delRepPenalty_warning;
+        (uint256 slashed, uint32 appliedPoints) = _lightEnforcement(id, vk, bps, points, address(0));
+        emit DeletionEnforcementApplied(id, vk, slashed, appliedPoints, count);
     }
 
     /// @notice DO disputes a VK that issued a signed, unexpired quote and then
@@ -1216,48 +1228,12 @@ contract StorageReceiptDispute {
     }
 
     /// @dev Lighter penalty path for admission-failure disputes.
-    function _enforceAdmissionPenalty(bytes32 admDisputeId, address vk, address doAddress) internal {
-        validAdmissionDisputeCount[vk] += 1;
-        uint32 count = validAdmissionDisputeCount[vk];
-
-        uint256 slashBps = count >= admOffenseThreshold_minor
-            ? admSlashBps_minor
-            : admSlashBps_warning;
-        uint32 repPenalty = count >= admOffenseThreshold_minor
-            ? admRepPenalty_minor
-            : admRepPenalty_warning;
-
-        uint256 slashed = 0;
-        if (address(stakingManager) != address(0)) {
-            uint256 stake = stakingManager.stakeOf(vk);
-            if (stake > 0) {
-                uint256 minS = stakingManager.minStake();
-                uint256 base = minS > 0 ? minS : stake;
-                uint256 amount = (base * slashBps) / 10000;
-                if (amount > stake) amount = stake;
-                if (amount > 0) {
-                    try stakingManager.slash(vk, amount) {
-                        slashed = amount;
-                    } catch {}
-                }
-            }
-            if (doAddress != address(0) && doCompensationBps > 0) {
-                uint256 minS = stakingManager.minStake();
-                if (minS > 0) {
-                    uint256 comp = (minS * doCompensationBps) / 10000;
-                    if (comp > 0) {
-                        try stakingManager.slashTo(vk, comp, doAddress) {} catch {}
-                    }
-                }
-            }
-        }
-
-        if (address(reputationManager) != address(0)) {
-            try reputationManager.recordVKDisputePenalty(vk, repPenalty, VIOLATION_WARNING)
-            {} catch {}
-        }
-
-        emit AdmissionEnforcementApplied(admDisputeId, vk, slashed, repPenalty, count);
+    function _enforceAdmissionPenalty(bytes32 id, address vk, address depositor) internal {
+        uint32 count = ++validAdmissionDisputeCount[vk];
+        uint256 bps = count >= admOffenseThreshold_minor ? admSlashBps_minor : admSlashBps_warning;
+        uint32 points = count >= admOffenseThreshold_minor ? admRepPenalty_minor : admRepPenalty_warning;
+        (uint256 slashed, uint32 appliedPoints) = _lightEnforcement(id, vk, bps, points, depositor);
+        emit AdmissionEnforcementApplied(id, vk, slashed, appliedPoints, count);
     }
 
     /// @notice Total number of submitted disputes.
@@ -1369,94 +1345,211 @@ contract StorageReceiptDispute {
         return (VIOLATION_WARNING, slashBps_warning, repPenalty_warning);
     }
 
-    /// @dev Core W6 enforcement: slash stake, record reputation, suspend/remove VK.
-    ///      All external calls are wrapped in try/catch so enforcement never reverts
-    ///      the dispute transaction even if a downstream contract misbehaves.
-    function _enforceW6(bytes32 disputeId, address vk) internal {
-        validDisputeCount[vk] += 1;
+    /// @dev Final judgment is independent of failed enforcement. Financial
+    /// failures are never replayed against a later deposit (approved D2).
+    function _enforceW6(bytes32 id, address vk) internal {
+        uint32 count = ++validDisputeCount[vk];
         lastValidDisputeAt[vk] = uint64(block.timestamp);
-        uint32 count = validDisputeCount[vk];
-
-        (uint8 level, uint256 slashBps, uint32 repPenalty) = _violationParams(count);
-
-        // ── 1. Slash stake ──────────────────────────────────────────────────
-        uint256 slashed = 0;
-        if (address(stakingManager) != address(0)) {
-            uint256 stake = stakingManager.stakeOf(vk);
-            if (stake > 0) {
-                uint256 minS  = stakingManager.minStake();
-                // Slash a fraction of minStake (or of actual stake if no minStake set).
-                uint256 base   = minS > 0 ? minS : stake;
-                uint256 amount = (base * slashBps) / 10000;
-                if (amount > stake) amount = stake;
-                if (amount > 0) {
-                    try stakingManager.slash(vk, amount) {
-                        slashed = amount;
-                    } catch {}
-                }
-            }
-        }
-
-        // ── 1b. No escrow moves here: settleDisputedEscrow refunds the file's escrow and
-        //        pays the compensation to its depositor, once the escrow is proven to be it.
-
-        // ── 2. Record reputation penalty ─────────────────────────────────
-        if (address(reputationManager) != address(0)) {
-            try reputationManager.recordVKDisputePenalty(vk, repPenalty, level) {} catch {}
-        }
-
-        // ── 3. Suspension / removal based on violation level ─────────────
-        uint64 suspUntil      = 0;
-        bool   permanentRemoval = false;
-
+        (uint8 level, uint256 bps, uint32 points) = _violationParams(count);
+        uint256 registryBudget = (level == VIOLATION_MAJOR ? RESTRICTION_GAS : 0) +
+            (level == VIOLATION_MALICIOUS || address(stakingManager) != address(0) ? RESTRICTION_GAS : 0);
+        Enforcement storage r = _startEnforcement(id, vk, bps, points, level, address(0), registryBudget);
         if (level == VIOLATION_MAJOR) {
-            suspUntil = uint64(block.timestamp) + suspensionSeconds_major;
-            suspendedUntil[vk] = suspUntil;
-            _trySuspendInRegistry(vk, suspUntil);
-            emit VKSuspendedByDispute(vk, suspUntil, count);
-
+            uint256 until = block.timestamp + uint256(suspensionSeconds_major);
+            if (until <= type(uint64).max) r.until = uint64(until);
+            else _setState(r, 3, EnforcementState.Unassessed);
+        }
+        (bool assessed, uint256 minimum) = _enforceMoney(r, id, bps, address(0));
+        _enforceReputation(r, id, level);
+        bool removal;
+        if (level == VIOLATION_MAJOR && r.until != 0) {
+            suspendedUntil[vk] = r.until;
+            _setState(r, 3, EnforcementState.Pending);
+            _attemptRestriction(id, 3);
+            if (_done(r, 3)) emit VKSuspendedByDispute(vk, r.until, count);
         } else if (level == VIOLATION_MALICIOUS) {
-            permanentlySuspended[vk] = true;
-            permanentRemoval = true;
-            _tryDeactivateInRegistry(vk);
-            emit VKPermanentlyRemovedByDispute(vk, count);
+            removal = true;
         }
-
-        // ── 4. Stake-exhaustion check ─────────────────────────────────────
-        // If stake fell below minimum after slashing, auto-deactivate regardless
-        // of violation level.  This is the protection for Test E.
-        if (!permanentRemoval && address(stakingManager) != address(0)) {
-            uint256 remaining = stakingManager.stakeOf(vk);
-            uint256 minS      = stakingManager.minStake();
-            if (minS > 0 && remaining < minS) {
-                permanentlySuspended[vk] = true;
-                permanentRemoval = true;
-                _tryDeactivateInRegistry(vk);
-                emit VKPermanentlyRemovedByDispute(vk, count);
+        if (!removal && address(r.staking) != address(0)) {
+            if (!assessed) _setState(r, 4, EnforcementState.Unassessed);
+            else {
+                try this.executeRestriction{gas: 80000}(id, 2) returns (uint256 remaining) {
+                    removal = minimum > 0 && remaining < minimum;
+                } catch { _setState(r, 4, EnforcementState.Unassessed); }
             }
         }
-
-        emit W6EnforcementApplied(
-            disputeId, vk, level, slashed, repPenalty, count,
-            suspUntil, permanentRemoval
-        );
+        if (removal) {
+            permanentlySuspended[vk] = true; // Existing decision only; not an M-06 policy change.
+            _setState(r, 4, EnforcementState.Pending);
+            _attemptRestriction(id, 4);
+            if (_done(r, 4)) emit VKPermanentlyRemovedByDispute(vk, count);
+        }
+        _finishEnforcement(id, r);
+        emit W6EnforcementApplied(id, vk, level, _done(r, 0) ? r.directAmount : 0,
+            _done(r, 2) ? points : 0, count, _done(r, 3) ? r.until : 0, _done(r, 4));
     }
 
-    function _trySuspendInRegistry(address vk, uint64 until) internal {
-        if (address(vkRegistry) == address(0)) return;
-        try vkRegistry.isRegisteredVaultKeeper(vk) returns (bool registered) {
-            if (registered) {
-                try vkRegistry.suspendVaultKeeper(vk, until) {} catch {}
+    function _lightEnforcement(bytes32 id, address vk, uint256 bps, uint32 points, address recipient)
+        private returns (uint256, uint32)
+    {
+        Enforcement storage r = _startEnforcement(id, vk, bps, points, VIOLATION_WARNING, recipient, 0);
+        _enforceMoney(r, id, bps, recipient);
+        _enforceReputation(r, id, VIOLATION_WARNING);
+        _finishEnforcement(id, r);
+        return (_done(r, 0) ? r.directAmount : 0, _done(r, 2) ? points : 0);
+    }
+
+    function _startEnforcement(bytes32 id, address vk, uint256 bps, uint32 points,
+                               uint8 level, address recipient, uint256 registryBudget)
+        private returns (Enforcement storage r) {
+        if (_enforcing || _enforcement[id].vk != address(0)) revert DuplicateDispute();
+        // A nonfatal callback must not let estimateGas select a cheap, silently
+        // underfunded execution. Reserve all applicable call budgets and bounded
+        // storage/event bookkeeping; unused supplied gas is not consumed.
+        uint256 required = 300000 + registryBudget;
+        if (address(stakingManager) != address(0)) required += MONEY_GAS;
+        if (address(reputationManager) != address(0)) required += REPUTATION_GAS;
+        if (gasleft() < required) revert InsufficientEnforcementGas();
+        _enforcing = true;
+        r = _enforcement[id];
+        r.vk = vk;
+        r.registry = vkRegistry;
+        r.staking = stakingManager;
+        r.reputation = reputationManager;
+        r.points = points;
+        // Provenance only: no caller-provided witness can authorize a later debit.
+        // No file-policy, PRE/requester identifier or early W6 depositor is recorded.
+        r.context = keccak256(abi.encode(id, address(r.staking), address(r.reputation),
+            address(r.registry), recipient, bps, doCompensationBps, points, level,
+            suspensionSeconds_major, block.timestamp));
+    }
+
+    function _enforceMoney(Enforcement storage r, bytes32 id, uint256 bps, address recipient)
+        private returns (bool assessed, uint256 minimum)
+    {
+        if (address(r.staking) == address(0)) return (true, 0);
+        uint256 compBps = doCompensationBps;
+        try this.executeFinancial{gas: MONEY_GAS}(id, bps, compBps, recipient)
+            returns (uint32 states, uint256 direct, uint256 compensation, uint256 minS, bytes32 basis) {
+            r.states = (r.states & ~uint32(255)) | (states & 255);
+            r.directAmount = direct;
+            r.compensationAmount = compensation;
+            r.context = keccak256(abi.encode(r.context, basis));
+            return (true, minS);
+        } catch {
+            _setState(r, 0, bps == 0 ? EnforcementState.Skipped : EnforcementState.Unassessed);
+            if (recipient != address(0) && compBps > 0) _setState(r, 1, EnforcementState.Unassessed);
+        }
+    }
+
+    function _enforceReputation(Enforcement storage r, bytes32 id, uint8 level) private {
+        if (address(r.reputation) == address(0)) return;
+        try this.executeReputation{gas: REPUTATION_GAS}(id, level)
+            returns (bool credited) {
+            _setState(r, 2, credited ? EnforcementState.Credited : EnforcementState.Applied);
+        } catch { _setState(r, 2, EnforcementState.Unassessed); }
+    }
+
+    function _state(Enforcement storage r, uint8 action) private view returns (EnforcementState) {
+        return EnforcementState(uint8(r.states >> (4 * action)) & 15);
+    }
+
+    function _setState(Enforcement storage r, uint8 action, EnforcementState value) private {
+        uint32 shift = uint32(action) * 4;
+        r.states = (r.states & ~(uint32(15) << shift)) | (uint32(value) << shift);
+    }
+
+    function _done(Enforcement storage r, uint8 action) private view returns (bool) {
+        EnforcementState s = _state(r, action);
+        return s == EnforcementState.Applied || s == EnforcementState.Credited;
+    }
+
+    function _finishEnforcement(bytes32 id, Enforcement storage r) private {
+        emit EnforcementOutcome(id, r.states);
+        _enforcing = false;
+    }
+
+    modifier enforcementSelf() {
+        if (msg.sender != address(this) || !_enforcing) revert Unauthorized();
+        _;
+    }
+
+    // The self-only frame also catches ABI decoding failures and rolls back
+    // subcall effects; Solidity try/catch alone does not catch caller-side decoding.
+    function executeFinancial(bytes32 id, uint256 bps, uint256 compBps, address recipient)
+        external enforcementSelf returns (uint32, uint256, uint256, uint256, bytes32)
+    {
+        Enforcement storage r = _enforcement[id];
+        (uint32 states, uint256 direct, uint256 compensation, uint256 minimum, bytes32 basis) =
+            r.staking.assessVKDispute(r.vk, bps, compBps, recipient);
+        // Only assessed/funded, explicit skip, or unknown assessment are valid
+        // financial results. An incompatible status schema must roll back too.
+        uint256 allowed = (1 << uint8(EnforcementState.Applied)) |
+            (1 << uint8(EnforcementState.Credited)) | (1 << uint8(EnforcementState.Skipped)) |
+            (1 << uint8(EnforcementState.Unassessed));
+        if (states > 255 || ((allowed >> (states & 15)) & 1) == 0 ||
+            (((allowed | 1) >> (states >> 4)) & 1) == 0) revert InvalidParameters();
+        return (states, direct, compensation, minimum, basis);
+    }
+
+    function executeReputation(bytes32 id, uint8 level) external enforcementSelf returns (bool) {
+        Enforcement storage r = _enforcement[id];
+        return r.reputation.recordVKDisputePenaltyFor(r.vk, r.points, level, id);
+    }
+
+    function _attemptRestriction(bytes32 id, uint8 action) private {
+        try this.executeRestriction{gas: RESTRICTION_GAS}(id, action) {} catch {}
+    }
+
+    function executeRestriction(bytes32 id, uint8 action) external enforcementSelf returns (uint256 remaining) {
+        Enforcement storage r = _enforcement[id];
+        if (action == 2) return r.staking.stakeOf(r.vk);
+
+        if (action == 3 && r.until <= block.timestamp) {
+            _setState(r, action, EnforcementState.Expired);
+            return 0;
+        }
+        try r.registry.getVaultKeeper{gas: 100000}(r.vk) returns (IVaultKeeperRegistry_W6.Profile memory p) {
+            if (p.vkAddress != r.vk) return 0;
+            if ((action == 3 && p.suspendedUntil >= r.until) || (action == 4 && !p.active)) {
+                _setState(r, action, EnforcementState.Applied);
+            } else if (action == 3) {
+                try r.registry.suspendVaultKeeper{gas: 100000}(r.vk, r.until) {
+                    _setState(r, action, EnforcementState.Applied);
+                } catch {}
+            } else {
+                try r.registry.deactivateVaultKeeper{gas: 100000}(r.vk) {
+                    _setState(r, action, EnforcementState.Applied);
+                } catch {}
             }
         } catch {}
     }
 
-    function _tryDeactivateInRegistry(address vk) internal {
-        if (address(vkRegistry) == address(0)) return;
-        try vkRegistry.isRegisteredVaultKeeper(vk) returns (bool registered) {
-            if (registered) {
-                try vkRegistry.deactivateVaultKeeper(vk) {} catch {}
-            }
-        } catch {}
+    /// @notice Original registry decisions only. No historical financial debit,
+    /// reputation repricing, new counter or caller-supplied target/beneficiary.
+    function retryEnforcement(bytes32 id) external returns (uint32) {
+        Enforcement storage r = _enforcement[id];
+        if (_enforcing || r.vk == address(0)) revert InvalidParameters();
+        uint256 budget;
+        for (uint8 action = 3; action < 5; ++action) {
+            if (_state(r, action) == EnforcementState.Pending) budget += RESTRICTION_GAS;
+        }
+        if (budget != 0 && gasleft() < budget + 80000) revert InsufficientEnforcementGas();
+        _enforcing = true;
+        for (uint8 action = 3; action < 5; ++action) {
+            if (_state(r, action) == EnforcementState.Pending) _attemptRestriction(id, action);
+        }
+        _finishEnforcement(id, r);
+        return r.states;
+    }
+
+    /// @notice States are historical initial outcomes: Credited means fully
+    /// funded, not necessarily still undelivered. Current credit is at staking.
+    function enforcementStatus(bytes32 id) external view returns (
+        bool exists, uint32 states, bytes32 context, uint256 directAmount,
+        uint256 compensationAmount, uint32 points, uint64 until
+    ) {
+        Enforcement storage r = _enforcement[id];
+        return (r.vk != address(0), r.states, r.context, r.directAmount, r.compensationAmount, r.points, r.until);
     }
 }
