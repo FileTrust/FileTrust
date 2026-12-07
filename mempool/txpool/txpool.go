@@ -435,6 +435,31 @@ func (p *TxPool) PoolNonce(addr common.Address) uint64 {
 	return nonce
 }
 
+// PoolNonceWithError reports unavailable subpool state instead of manufacturing
+// a nonce during startup. The optional checked interface preserves the existing
+// SubPool contract for pools whose Nonce method is always available.
+func (p *TxPool) PoolNonceWithError(addr common.Address) (uint64, error) {
+	var nonce uint64
+	for _, subpool := range p.Subpools {
+		var next uint64
+		if checked, ok := subpool.(interface {
+			NonceWithError(common.Address) (uint64, error)
+		}); ok {
+			var err error
+			next, err = checked.NonceWithError(addr)
+			if err != nil {
+				return 0, err
+			}
+		} else {
+			next = subpool.Nonce(addr)
+		}
+		if next > nonce {
+			nonce = next
+		}
+	}
+	return nonce, nil
+}
+
 // Nonce returns the next nonce of an account at the current chain head. Unlike
 // PoolNonce, this function does not account for pending executable transactions.
 func (p *TxPool) Nonce(addr common.Address) uint64 {

@@ -750,6 +750,19 @@ func (pool *LegacyPool) Nonce(addr common.Address) uint64 {
 	return pool.pendingNonces.get(addr)
 }
 
+// NonceWithError is the readiness-aware query for external callers. Init may
+// legitimately run before the first application state is available. Keep the
+// readiness check and nonce lookup under the same lock as state resets.
+func (pool *LegacyPool) NonceWithError(addr common.Address) (uint64, error) {
+	pool.mu.RLock()
+	defer pool.mu.RUnlock()
+
+	if pool.currentState == nil || pool.pendingNonces == nil {
+		return 0, txpool.ErrPoolNotReady
+	}
+	return pool.pendingNonces.get(addr), nil
+}
+
 // Stats retrieves the current pool stats, namely the number of pending and the
 // number of queued (non-executable) transactions.
 func (pool *LegacyPool) Stats() (int, int) {

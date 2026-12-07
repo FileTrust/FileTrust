@@ -21,7 +21,6 @@ import (
 	errorsmod "cosmossdk.io/errors"
 	sdkmath "cosmossdk.io/math"
 
-	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 )
@@ -217,16 +216,8 @@ func (b *Backend) GetTransactionCount(ctx context.Context, address common.Addres
 			currentHeight, height,
 		)
 	}
-	// Get nonce (sequence) from account
-	from := sdk.AccAddress(address.Bytes())
-	accRet := b.ClientCtx.AccountRetriever
-
-	err = accRet.EnsureExists(b.ClientCtx.WithCmdContext(ctx), from)
-	if err != nil {
-		// account doesn't exist yet, return 0
-		return &n, nil
-	}
-
+	// getAccountNonce distinguishes an absent account from an unavailable query.
+	// Do not turn startup/query failures into a successful zero nonce here.
 	includePending := blockNum == rpctypes.EthPendingBlockNumber
 	nonce, err := b.getAccountNonce(ctx, address, includePending, blockNum.Int64(), b.Logger)
 	if err != nil {
