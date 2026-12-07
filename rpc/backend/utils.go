@@ -58,20 +58,21 @@ func (b *Backend) getAccountNonce(ctx context.Context, accAddr common.Address, p
 	adr := sdk.AccAddress(accAddr.Bytes()).String()
 	ctx = types.ContextWithHeight(ctx, height)
 	res, err := queryClient.Account(ctx, &authtypes.QueryAccountRequest{Address: adr})
+	var nonce uint64
 	if err != nil {
 		st, ok := status.FromError(err)
-		// treat as account doesn't exist yet
-		if ok && st.Code() == codes.NotFound {
-			return 0, nil
+		// Only a genuinely absent account has a zero confirmed sequence. Pending
+		// queries must still check pool readiness and executable transactions.
+		if !ok || st.Code() != codes.NotFound {
+			return 0, err
 		}
-		return 0, err
+	} else {
+		var acc sdk.AccountI
+		if err := b.ClientCtx.InterfaceRegistry.UnpackAny(res.Account, &acc); err != nil {
+			return 0, err
+		}
+		nonce = acc.GetSequence()
 	}
-	var acc sdk.AccountI
-	if err := b.ClientCtx.InterfaceRegistry.UnpackAny(res.Account, &acc); err != nil {
-		return 0, err
-	}
-
-	nonce := acc.GetSequence()
 
 	if !pending {
 		return nonce, nil
@@ -83,7 +84,11 @@ func (b *Backend) getAccountNonce(ctx context.Context, accAddr common.Address, p
 	// PoolNonce includes only the contiguous executable prefix, not queued gaps.
 	// Its head may briefly lag the account query during a reset, so never return
 	// less than the confirmed sequence. Do not use TxPool.Nonce (confirmed only).
-	if next := b.Mempool.GetTxPool().PoolNonce(accAddr); next > nonce {
+	next, err := b.Mempool.GetTxPool().PoolNonceWithError(accAddr)
+	if err != nil {
+		return 0, err
+	}
+	if next > nonce {
 		nonce = next
 	}
 	return nonce, nil

@@ -233,9 +233,12 @@ func (b *Backend) SetTxDefaults(ctx context.Context, args evmtypes.TransactionAr
 		args.Value = new(hexutil.Big)
 	}
 	if args.Nonce == nil {
-		// get the nonce from the account retriever
-		// ignore error in case tge account doesn't exist yet
-		nonce, _ := b.getAccountNonce(ctx, *args.From, true, 0, b.Logger) // #nosec G703s
+		// Missing accounts are already handled by getAccountNonce. Unavailable
+		// state must remain an error rather than becoming an invented nonce.
+		nonce, err := b.getAccountNonce(ctx, *args.From, true, 0, b.Logger) // #nosec G703s
+		if err != nil {
+			return args, err
+		}
 		args.Nonce = (*hexutil.Uint64)(&nonce)
 	}
 

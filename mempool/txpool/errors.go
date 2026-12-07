@@ -21,6 +21,10 @@ import (
 )
 
 var (
+	// ErrPoolNotReady means the pool has no state database yet. RPC callers must
+	// return an error rather than interpreting an unavailable nonce as zero.
+	ErrPoolNotReady = errors.New("pending Ethereum transaction pool state is not ready")
+
 	// ErrAlreadyKnown is returned if the transactions is already contained
 	// within the pool.
 	ErrAlreadyKnown = errors.New("already known")
