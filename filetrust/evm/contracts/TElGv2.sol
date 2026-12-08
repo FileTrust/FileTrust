@@ -25,6 +25,8 @@
 //
 pragma solidity ^0.8.37;
 
+import "./PayoutLib.sol";
+
 error TElGv2_Error();
 
 interface IAccessControlFT_TElGv2 {
@@ -110,6 +112,7 @@ interface IZkDkgDisputeManager_TElGv2 {
 interface IReputationManager_TElGv2 {
     function recordPreSuccess(address guardian, uint256 speedScore) external;
     function recordPreFailure(address guardian, uint8 reasonCode) external;
+    function recordPreFailureFor(address guardian, uint8 reasonCode, bytes32 eventId) external returns (uint8);
     function recordPreReadyNotUsed(address guardian) external;
 }
 
@@ -139,6 +142,7 @@ interface IGuardianWorkReward_TElGv2 {
 
 interface IStakingManager_TElGv2 {
     function slashTo(address guardian, uint256 amount, address recipient) external;
+    function stakeOf(address guardian) external view returns (uint256);
 }
 
 interface IGuardianShareProof_TElGv2 {
@@ -266,6 +270,29 @@ contract TElGv2 {
     /// @notice Early-network reward pool paid for a used PRE part and for a PRE
     ///         ready-but-not-used; zero is off.
     address public guardianWorkReward;
+
+    // States match the existing enforcement vocabulary: None=0, Applied=1,
+    // Credited=2, Skipped=3, Pending=4, Unassessed=6. Only already deducted
+    // compensation is recoverable; no historical slash/reputation replay exists.
+    struct PreExpiryConsequence {
+        address reputation;
+        uint8 reputationState;
+        address staking;
+        uint8 compensationState;
+        uint256 requested;
+        uint256 funded;
+    }
+    mapping(uint256 => mapping(address => PreExpiryConsequence)) public preExpiryConsequence;
+    mapping(address => uint256) public preCompensationCredit;
+    uint256 public preCompensationCreditLiability;
+    address private _incomingCompensation;
+    bool private _payingCompensation;
+    bool private _expiringPre;
+    uint256 private constant PRE_ENFORCEMENT_GAS = 300_000;
+
+    event PreExpiryConsequenceRecorded(uint256 indexed requestId, address indexed guardian, uint8 reputationState, uint8 compensationState);
+    event PreCompensationCredited(address indexed recipient, uint256 amount);
+    event PreCompensationPaid(address indexed recipient, uint256 amount);
     /// @notice Gas reserved for that reward inside a PRE transaction (measured with the real
     ///         registry: about 68k when a Guardian is paid for the first time).
     uint256 private constant GUARDIAN_WORK_REWARD_GAS = 100_000;
@@ -852,7 +879,14 @@ contract TElGv2 {
         ))) % BABY_JUBJUB_FIELD_ORDER;
     }
 
-    function expirePreRequest(uint256 requestId) external {
+    modifier preExpiryOperation() {
+        if (_expiringPre || _payingCompensation) revert TElGv2_Error();
+        _expiringPre = true;
+        _;
+        _expiringPre = false;
+    }
+
+    function expirePreRequest(uint256 requestId) external preExpiryOperation {
         require(!_preExpired[requestId], "TElGv2: already expired");
 
         (bool reqExists, bytes32 fileId, address requester, , , , , , , ) =
@@ -874,7 +908,7 @@ contract TElGv2 {
             !IRewardManager_TElGv2(rewardManager).isAccessEscrowComplete(requestId) &&
             acl.isRequesterForFile(fileId, requester) && acl.hasRequestedReenc(requester);
         // Clear before any compensation/refund callback can open a new request.
-        try acl.clearReencRequestForFileFromTElg(fileId, requester) {} catch {}
+        acl.clearReencRequestForFileFromTElg(fileId, requester);
         if (rewardManager != address(0)) {
             IRewardManager_TElGv2(rewardManager).markAccessEscrowComplete(requestId);
         }
@@ -888,8 +922,15 @@ contract TElGv2 {
             address g = guardians[i];
             if (!_partials[requestId][g].exists) {
                 absentCount++;
+                PreExpiryConsequence storage consequence = preExpiryConsequence[requestId][g];
+                consequence.reputation = reputationManager;
+                consequence.staking = stakingManager;
                 if (reputationManager != address(0)) {
-                    try IReputationManager_TElGv2(reputationManager).recordPreFailure(g, 0) {} catch {}
+                    consequence.reputationState = 4;
+                    _requirePreEnforcementGas();
+                    try this.executePreExpiryReputation{gas: PRE_ENFORCEMENT_GAS}(requestId, g) returns (uint8 state) {
+                        consequence.reputationState = state;
+                    } catch { consequence.reputationState = 6; }
                 }
                 if (!_isGuardianActive(g) || _badPartialSubmitter[requestId][g]) {
                     inactiveGs[inactiveCount] = g;
@@ -899,14 +940,36 @@ contract TElGv2 {
         }
 
         if (inactiveCount > 0 && stakingManager != address(0) && rewardManager != address(0)) {
-            uint256 perG = IRewardManager_TElGv2(rewardManager).calculatePreExpiryCompensation(
-                requestId, inactiveCount
-            );
-            if (perG > 0) {
-                IStakingManager_TElGv2 sm = IStakingManager_TElGv2(stakingManager);
-                for (uint8 j = 0; j < inactiveCount; j++) {
-                    try sm.slashTo(inactiveGs[j], perG, requester) {} catch {}
+            uint256 perG;
+            bool assessed;
+            _requirePreEnforcementGas();
+            try this.preExpiryCompensationAmount{gas: PRE_ENFORCEMENT_GAS}(requestId, inactiveCount) returns (uint256 amount) {
+                perG = amount;
+                assessed = true;
+            } catch {}
+            for (uint8 j = 0; j < inactiveCount; j++) {
+                address g = inactiveGs[j];
+                PreExpiryConsequence storage consequence = preExpiryConsequence[requestId][g];
+                consequence.requested = perG;
+                consequence.compensationState = assessed ? 3 : 6;
+                if (assessed && perG > 0) {
+                    consequence.compensationState = 4;
+                    _requirePreEnforcementGas();
+                    try this.executePreExpiryCompensation{gas: PRE_ENFORCEMENT_GAS}(requestId, g, requester)
+                        returns (uint256 taken, bool credited)
+                    {
+                        consequence.funded = taken;
+                        consequence.compensationState = taken == 0 ? 3 : credited ? 2 : 1;
+                    } catch { consequence.compensationState = 6; }
                 }
+            }
+        }
+
+        for (uint8 i = 0; funded && i < n; i++) {
+            address g = guardians[i];
+            if (!_partials[requestId][g].exists) {
+                PreExpiryConsequence storage c = preExpiryConsequence[requestId][g];
+                emit PreExpiryConsequenceRecorded(requestId, g, c.reputationState, c.compensationState);
             }
         }
 
@@ -920,6 +983,66 @@ contract TElGv2 {
         }
 
         emit PreRequestExpired(requestId, fileId, requester, absentCount);
+    }
+
+    function _requirePreEnforcementGas() private view {
+        if (gasleft() < PRE_ENFORCEMENT_GAS + PRE_ENFORCEMENT_GAS / 63 + 80_000) revert TElGv2_Error();
+    }
+
+    // Self-only frames also isolate ABI decoding and no-code dependencies.
+    function executePreExpiryReputation(uint256 requestId, address guardian) external returns (uint8 state) {
+        if (msg.sender != address(this)) revert TElGv2_Error();
+        state = IReputationManager_TElGv2(preExpiryConsequence[requestId][guardian].reputation)
+            .recordPreFailureFor(guardian, 0, bytes32(requestId));
+        if (state < 1 || state > 3) revert TElGv2_Error();
+    }
+
+    function preExpiryCompensationAmount(uint256 requestId, uint8 count) external view returns (uint256) {
+        if (msg.sender != address(this)) revert TElGv2_Error();
+        return IRewardManager_TElGv2(rewardManager).calculatePreExpiryCompensation(requestId, count);
+    }
+
+    receive() external payable {
+        if (msg.sender != _incomingCompensation || _incomingCompensation == address(0)) revert TElGv2_Error();
+    }
+
+    /// @dev The existing authorized slashTo moves the original capped backing
+    /// here first. Recipient refusal cannot undo that deduction. Neither the
+    /// refund escrow nor the VK-dispute credit pool is used for this payment.
+    function executePreExpiryCompensation(uint256 requestId, address guardian, address requester)
+        external returns (uint256 taken, bool credited)
+    {
+        if (msg.sender != address(this) || _payingCompensation) revert TElGv2_Error();
+        _payingCompensation = true;
+        PreExpiryConsequence storage c = preExpiryConsequence[requestId][guardian];
+        IStakingManager_TElGv2 sm = IStakingManager_TElGv2(c.staking);
+        if (sm.stakeOf(guardian) != 0) {
+            uint256 beforeBalance = address(this).balance;
+            _incomingCompensation = c.staking;
+            sm.slashTo(guardian, c.requested, address(this));
+            _incomingCompensation = address(0);
+            taken = address(this).balance - beforeBalance;
+            if (taken == 0 || taken > c.requested) revert TElGv2_Error();
+            credited = !PayoutLib.trySend(requester, taken);
+            if (credited) {
+                preCompensationCredit[requester] += taken;
+                preCompensationCreditLiability += taken;
+                emit PreCompensationCredited(requester, taken);
+            }
+        }
+        _payingCompensation = false;
+    }
+
+    /// @notice Anyone can deliver funded compensation only to its fixed payee.
+    function withdrawPreCompensationCredit(address recipient) external {
+        uint256 amount = preCompensationCredit[recipient];
+        if (_payingCompensation || amount == 0) revert TElGv2_Error();
+        _payingCompensation = true;
+        preCompensationCredit[recipient] = 0;
+        preCompensationCreditLiability -= amount;
+        PayoutLib.send(recipient, amount);
+        _payingCompensation = false;
+        emit PreCompensationPaid(recipient, amount);
     }
 
     function declareReadyForRequest(uint256 requestId) external {
