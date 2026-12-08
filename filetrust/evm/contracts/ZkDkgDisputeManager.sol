@@ -70,6 +70,7 @@ interface IGuardianRegistry_ZkDkg {
 interface IReputationManager_ZkDkg {
     function recordDkgFailure(address guardian, uint8 reasonCode) external;
     function recordVerifiedDkgComplaint(address guardian, address reporter, uint8 reasonCode) external;
+    function recordVerifiedDkgComplaintFor(address guardian, address reporter, uint8 reasonCode, bytes32 eventId) external returns (uint8);
 }
 
 interface IZkDkgCoordinatorV2_Acknowledge {
@@ -171,6 +172,18 @@ contract ZkDkgDisputeManager {
     mapping(bytes32 => uint256) public pendingDisputes;
     mapping(bytes32 => uint32) public excludedDealers;
     mapping(bytes32 => mapping(address => uint256)) public pendingReceiverDisputes;
+
+    // Complaint reputation is a compound monetary callback, not a notification.
+    // Unknown original assessments are visible and never replayed against later
+    // stake. Existing accepted-duty compensation remains in DkgAttemptEscrow.
+    struct ComplaintConsequence {
+        address reputation;
+        uint8 state; // None=0, Applied=1, Credited=2, Skipped=3, Unassessed=6.
+    }
+    mapping(bytes32 => ComplaintConsequence) public complaintConsequence;
+    bool private _resolvingComplaint;
+    uint256 private constant COMPLAINT_REPUTATION_GAS = 300_000;
+    event ComplaintConsequenceRecorded(bytes32 indexed disputeId, uint8 state);
 
     event DkgContractSet(address indexed dkg);
     event ZkDkgCoordinatorV2Set(address indexed coordinator);
@@ -482,7 +495,14 @@ contract ZkDkgDisputeManager {
         );
     }
 
-    function justifyZkDkgEncryptedShareDispute(bytes32 disputeId, ZkDkgShareProof calldata proof) external {
+    modifier complaintResolution() {
+        if (_resolvingComplaint) revert ZkDkgDispute_Error();
+        _resolvingComplaint = true;
+        _;
+        _resolvingComplaint = false;
+    }
+
+    function justifyZkDkgEncryptedShareDispute(bytes32 disputeId, ZkDkgShareProof calldata proof) external complaintResolution {
         EncryptedShareDispute storage d = _disputes[disputeId];
         if (!(d.exists && !d.resolved)) revert ZkDkgDispute_Error();
         if (msg.sender != d.dealer) revert ZkDkgDispute_Error();
@@ -500,16 +520,12 @@ contract ZkDkgDisputeManager {
         --pendingDisputes[d.materialId];
         --pendingReceiverDisputes[d.materialId][d.receiver];
 
-        if (reputationManager != address(0)) {
-            try IReputationManager_ZkDkg(reputationManager).recordVerifiedDkgComplaint(d.receiver, d.dealer, 3) {
-            } catch {
-            }
-        }
+        _recordComplaintConsequence(disputeId, d.receiver, d.dealer, 3);
 
         emit ZkDkgEncryptedShareDisputeJustified(disputeId, d.dealer, d.receiver);
     }
 
-    function finalizeExpiredZkDkgEncryptedShareDispute(bytes32 disputeId) external {
+    function finalizeExpiredZkDkgEncryptedShareDispute(bytes32 disputeId) external complaintResolution {
         EncryptedShareDispute storage d = _disputes[disputeId];
         if (!(d.exists && !d.resolved)) revert ZkDkgDispute_Error();
         require(block.timestamp > d.deadline, "ZKDKG: dispute still live");
@@ -521,17 +537,40 @@ contract ZkDkgDisputeManager {
         _excludedDealer[dealerScope(d.materialId, d.keyEpoch, d.shareVersion, d.isRefresh, d.dealerIndex)] = true;
         excludedDealers[d.materialId] |= uint32(1) << (d.dealerIndex - 1);
 
-        if (reputationManager != address(0)) {
-            try IReputationManager_ZkDkg(reputationManager).recordVerifiedDkgComplaint(d.dealer, d.receiver, 2) {
-            } catch {
-            }
-        }
+        _recordComplaintConsequence(disputeId, d.dealer, d.receiver, 2);
         // Financial fault is assessed exactly once by the accepted-duty
         // controller against this attempt's segregated bond. No direct slash
         // consumes custody stake or treats a swallowed callback as payment.
 
         emit ZkDkgDealerExcluded(d.fileId, d.keyEpoch, d.shareVersion, d.isRefresh, d.dealer, d.dealerIndex);
         emit ZkDkgEncryptedShareDisputeExpired(disputeId, d.dealer, d.receiver);
+    }
+
+    function _recordComplaintConsequence(bytes32 disputeId, address guardian, address reporter, uint8 reason) private {
+        address manager = reputationManager;
+        ComplaintConsequence storage consequence = complaintConsequence[disputeId];
+        consequence.reputation = manager;
+        if (manager != address(0)) {
+            // Reserve the complete callback budget plus EIP-150/bookkeeping gas;
+            // provider estimation must not finalize by starving this action.
+            if (gasleft() < COMPLAINT_REPUTATION_GAS + COMPLAINT_REPUTATION_GAS / 63 + 40_000) revert ZkDkgDispute_Error();
+            consequence.state = 6;
+            if (manager.code.length != 0) {
+                try this.executeComplaintConsequence{gas: COMPLAINT_REPUTATION_GAS}(disputeId, guardian, reporter, reason)
+                    returns (uint8 state)
+                { consequence.state = state; } catch {}
+            }
+        }
+        emit ComplaintConsequenceRecorded(disputeId, consequence.state);
+    }
+
+    function executeComplaintConsequence(bytes32 disputeId, address guardian, address reporter, uint8 reason)
+        external returns (uint8 state)
+    {
+        if (msg.sender != address(this)) revert ZkDkgDispute_Error();
+        state = IReputationManager_ZkDkg(complaintConsequence[disputeId].reputation)
+            .recordVerifiedDkgComplaintFor(guardian, reporter, reason, disputeId);
+        if (state < 1 || state > 3) revert ZkDkgDispute_Error();
     }
 
     function getDispute(bytes32 disputeId) external view returns (EncryptedShareDispute memory) {

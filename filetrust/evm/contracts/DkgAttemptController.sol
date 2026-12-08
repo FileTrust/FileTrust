@@ -45,6 +45,10 @@ interface IDkgControllerGuardians {
 }
 interface IDkgControllerReputation {
     function recordDkgFailure(address guardian, uint8 reasonCode) external;
+    function recordDkgFailureFor(address guardian, uint8 reasonCode, bytes32 eventId) external returns (uint8);
+    function getGuardianStats(address guardian) external view returns (
+        uint32, uint32, uint32, uint32, uint32, uint32, uint32, uint32, uint64, uint32
+    );
 }
 
 /// @notice Production accounting/lifecycle component for a versioned DKG
@@ -91,6 +95,7 @@ contract DkgAttemptController is ReentrancyGuard {
     DkgAttemptEscrow public escrow;
     uint256 public activeCount;
     uint64 public constant MAX_STAGE_DURATION = 1 days;
+    uint256 private constant REPUTATION_CALLBACK_GAS = 300_000;
     mapping(bytes32 => Job) private _jobs;
     mapping(bytes32 => Preparation) public preparations;
     mapping(bytes32 => bytes32) public materialForRegistryId;
@@ -111,6 +116,7 @@ contract DkgAttemptController is ReentrancyGuard {
     event MaterialStageReady(bytes32 indexed materialId, uint64 readyAt);
     event AttemptAccounted(bytes32 indexed materialId, uint8 outcome, uint8 faults, uint256 compensation);
     event ReputationDeferred(bytes32 indexed materialId, address indexed guardian);
+    event ReputationReported(bytes32 indexed materialId, address indexed guardian, uint8 state);
     event AttemptPrepared(bytes32 indexed materialId, bytes32 requestHash, address evidence);
 
     constructor(address coordinator_, address acl_, address staking_) {
@@ -398,20 +404,49 @@ contract DkgAttemptController is ReentrancyGuard {
     }
 
     function syncReputation(bytes32 materialId, address guardian) external nonReentrant returns (bool) {
-        _job(materialId);
+        Job storage j = _job(materialId);
+        // Only the existing unconditional first-failure warning is provably
+        // nonmonetary after the original callback failed. All other unknown
+        // historical assessments remain pending; later deposits are not backing.
+        if (!reputationPending[materialId][guardian] || !_firstWarningAvailable(j.reputation, guardian)) return false;
         return _reportReputation(materialId, guardian);
+    }
+
+    function reputationRecoveryState(bytes32 materialId, address guardian) external view returns (uint8) {
+        if (!reputationPending[materialId][guardian]) return 0;
+        return _firstWarningAvailable(_jobs[materialId].reputation, guardian) ? 4 : 6;
+    }
+
+    function _firstWarningAvailable(address reputation, address guardian) private view returns (bool) {
+        (bool ok, bytes memory data) = reputation.staticcall{gas: 40_000}(
+            abi.encodeCall(IDkgControllerReputation.getGuardianStats, (guardian))
+        );
+        if (!ok || data.length != 320) return false;
+        uint256 failures;
+        // Third word in the existing ten-word fixed return tuple: failedDKG.
+        assembly ("memory-safe") { failures := mload(add(data, 96)) }
+        return failures == 0;
     }
 
     function _reportReputation(bytes32 materialId, address guardian) private returns (bool) {
         if (!reputationPending[materialId][guardian]) return false;
+        // A self-only frame isolates no-code and ABI-decoding failures, too.
+        if (gasleft() < REPUTATION_CALLBACK_GAS + REPUTATION_CALLBACK_GAS / 63 + 40_000) revert InvalidState();
         reputationPending[materialId][guardian] = false;
-        try IDkgControllerReputation(_jobs[materialId].reputation).recordDkgFailure(guardian, 1) {
+        try this.executeDkgReputation{gas: REPUTATION_CALLBACK_GAS}(materialId, guardian) returns (uint8 state) {
+            emit ReputationReported(materialId, guardian, state);
             return true;
         } catch {
             reputationPending[materialId][guardian] = true;
             emit ReputationDeferred(materialId, guardian);
             return false;
         }
+    }
+
+    function executeDkgReputation(bytes32 materialId, address guardian) external returns (uint8 state) {
+        if (msg.sender != address(this)) revert Unauthorized();
+        state = IDkgControllerReputation(_jobs[materialId].reputation).recordDkgFailureFor(guardian, 1, materialId);
+        if (state < 1 || state > 3) revert InvalidState();
     }
 
     function releaseDkgDuty(bytes32 id, address guardian) external onlyRegistry { escrow.release(id, guardian); }
