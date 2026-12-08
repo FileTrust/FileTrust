@@ -74,6 +74,22 @@ contract StakingManager is FileTrustOwnable {
     uint256 public vkDisputeCreditLiability;
     bool private _vkDisputePaying;
 
+    // PRE/DKG reputation penalties only: actual deducted Guardian stake, held
+    // for the original treasury when delivery fails. No VK or requester funds.
+    mapping(address => uint256) public guardianPenaltyCredit;
+    uint256 public guardianPenaltyCreditLiability;
+    bool private _guardianPenaltyPaying;
+
+    event GuardianPenaltyCreditFunded(address indexed recipient, uint256 amount);
+    event GuardianPenaltyCreditPaid(address indexed recipient, uint256 amount);
+
+    modifier guardianPenaltyPayment() {
+        require(!_guardianPenaltyPaying, "StakingManager: guardian payout in progress");
+        _guardianPenaltyPaying = true;
+        _;
+        _guardianPenaltyPaying = false;
+    }
+
     event VKDisputeCreditFunded(address indexed recipient, uint256 amount);
     event VKDisputeCreditPaid(address indexed recipient, uint256 amount);
 
@@ -447,6 +463,42 @@ contract StakingManager is FileTrustOwnable {
             PayoutLib.send(reporter, share);
             emit StakeSlashed(guardian, share, stake, reporter);
         }
+    }
+
+    /// @notice Synchronous assessed PRE/DKG reputation charge. The complaint
+    /// fine uses its original admission cap; serious points use the existing
+    /// ordinary-stake cap. Both pay only the treasury at assessment time.
+    function slashGuardianPenaltyWithCredit(address guardian, uint256 amount, bool admissionCapped)
+        external onlyAuthorizedSlasher guardianPenaltyPayment returns (uint256 slashed, bool credited)
+    {
+        slashed = amount;
+        if (admissionCapped) {
+            uint256 cap = guardianPenaltyCap(guardian);
+            if (slashed > cap) slashed = cap;
+            if (slashed == 0) return (0, false);
+        }
+        require(slashed > 0 && stakeOf[guardian] > 0, "StakingManager: no assessed guardian charge");
+        if (slashed > stakeOf[guardian]) slashed = stakeOf[guardian];
+        stakeOf[guardian] -= slashed;
+        if (lockedStakeOf[guardian] > stakeOf[guardian]) lockedStakeOf[guardian] = stakeOf[guardian];
+        address recipient = treasury;
+        credited = !PayoutLib.trySend(recipient, slashed);
+        if (credited) {
+            guardianPenaltyCredit[recipient] += slashed;
+            guardianPenaltyCreditLiability += slashed;
+            emit GuardianPenaltyCreditFunded(recipient, slashed);
+        }
+        emit StakeSlashed(guardian, slashed, stakeOf[guardian], recipient);
+    }
+
+    /// @notice Permissionless delivery of backed cash to its fixed recipient.
+    function withdrawGuardianPenaltyCredit(address recipient) external guardianPenaltyPayment {
+        uint256 amount = guardianPenaltyCredit[recipient];
+        require(amount > 0, "StakingManager: no guardian credit");
+        guardianPenaltyCredit[recipient] = 0;
+        guardianPenaltyCreditLiability -= amount;
+        PayoutLib.send(recipient, amount);
+        emit GuardianPenaltyCreditPaid(recipient, amount);
     }
 
     /// @notice Most one penalty takes from `guardian`: GUARDIAN_PENALTY_CAP_BPS of the minimum

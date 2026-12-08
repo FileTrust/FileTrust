@@ -31,6 +31,7 @@ interface IStakingManager {
     function stakeOf(address staker) external view returns (uint256);
     function slash(address guardian, uint256 amount) external;
     function slashGuardianPenalty(address guardian, uint256 amount, address reporter) external returns (uint256);
+    function slashGuardianPenaltyWithCredit(address guardian, uint256 amount, bool admissionCapped) external returns (uint256, bool);
     function maxGuardianPenaltyWei() external view returns (uint256);
     function vkDisputeBasis(address vk) external view returns (uint256, uint256, address);
     function slashForVKDispute(address vk, uint256 amount, address recipient) external returns (uint256, bool);
@@ -471,6 +472,17 @@ contract ReputationManager is FileTrustOwnable {
     }
 
     function recordDkgFailure(address guardian, uint8 reasonCode) external onlyAuthorizedProtocol {
+        _recordDkgFailure(guardian, reasonCode, false);
+    }
+
+    function recordDkgFailureFor(address guardian, uint8 reasonCode, bytes32 eventId)
+        external onlyAuthorizedProtocol returns (uint8 state)
+    {
+        if (!_firstCharge(guardian, eventId)) return 3;
+        return _recordDkgFailure(guardian, reasonCode, true) ? 2 : 1;
+    }
+
+    function _recordDkgFailure(address guardian, uint8 reasonCode, bool funded) private returns (bool credited) {
         GuardianStats storage stats = _guardianStats[guardian];
         _initializeGuardianIfNeeded(stats);
 
@@ -480,7 +492,7 @@ contract ReputationManager is FileTrustOwnable {
         if (stats.failedDKG == 1) {
             // First offense: warning only — benefit of the doubt (transient network issue).
             emit DkgFailureWarned(guardian, stats.failedDKG, reasonCode, uint64(block.timestamp));
-            return;
+            return false;
         }
 
         uint32 penalty = _failureReputationPenalty(reasonCode);
@@ -500,10 +512,15 @@ contract ReputationManager is FileTrustOwnable {
             // Repeated offender: this failure's points are slashed at once, also below the
             // threshold. The serious-penalty slash below does not slash them again.
             guardianPointsSlashed[guardian] += penalty;
-            _slashIfConfigured(guardian, SLASH_UNIT * uint256(penalty));
+            uint256 amount = SLASH_UNIT * uint256(penalty);
+            if (funded && stakingManager != address(0) && amount > 0 && _hasStake(guardian)) {
+                (, credited) = IStakingManager(stakingManager).slashGuardianPenaltyWithCredit(guardian, amount, false);
+            } else {
+                _slashIfConfigured(guardian, amount);
+            }
         }
 
-        _checkSeriousPenalty(guardian, stats);
+        if (_checkSeriousPenaltyFor(guardian, stats, funded)) credited = true;
     }
 
     function recordPrePartial(address guardian) external onlyAuthorizedProtocol {
@@ -572,6 +589,19 @@ contract ReputationManager is FileTrustOwnable {
     }
 
     function recordPreFailure(address guardian, uint8 reasonCode) external onlyAuthorizedProtocol {
+        _recordPreFailure(guardian, reasonCode, false);
+    }
+
+    /// @notice An authenticated PRE expiry, once. Credit is already deducted
+    /// treasury cash, not a future charge against a Guardian's next deposit.
+    function recordPreFailureFor(address guardian, uint8 reasonCode, bytes32 eventId)
+        external onlyAuthorizedProtocol returns (uint8 state)
+    {
+        if (!_firstCharge(guardian, eventId)) return 3;
+        return _recordPreFailure(guardian, reasonCode, true) ? 2 : 1;
+    }
+
+    function _recordPreFailure(address guardian, uint8 reasonCode, bool funded) private returns (bool) {
         GuardianStats storage stats = _guardianStats[guardian];
         _initializeGuardianIfNeeded(stats);
 
@@ -591,7 +621,7 @@ contract ReputationManager is FileTrustOwnable {
             uint64(block.timestamp)
         );
 
-        _checkSeriousPenalty(guardian, stats);
+        return _checkSeriousPenaltyFor(guardian, stats, funded);
     }
 
     function submitDkgComplaint(address guardian, address reporter, uint8 reasonCode) external onlyAuthorizedProtocol {
@@ -626,6 +656,20 @@ contract ReputationManager is FileTrustOwnable {
         external
         onlyAuthorizedProtocol
     {
+        _recordVerifiedDkgComplaint(guardian, reporter, reasonCode, false);
+    }
+
+    /// @notice Once-only verified DKG consequence with exact funded fallback.
+    function recordVerifiedDkgComplaintFor(address guardian, address reporter, uint8 reasonCode, bytes32 eventId)
+        external onlyAuthorizedProtocol returns (uint8 state)
+    {
+        if (!_firstCharge(guardian, eventId)) return 3;
+        return _recordVerifiedDkgComplaint(guardian, reporter, reasonCode, true) ? 2 : 1;
+    }
+
+    function _recordVerifiedDkgComplaint(address guardian, address reporter, uint8 reasonCode, bool funded)
+        private returns (bool credited)
+    {
         GuardianStats storage stats = _guardianStats[guardian];
         _initializeGuardianIfNeeded(stats);
 
@@ -644,8 +688,9 @@ contract ReputationManager is FileTrustOwnable {
             uint64(block.timestamp)
         );
 
-        _chargeComplaintFine(guardian, complaintPenalty);
-        _checkSeriousPenalty(guardian, stats);
+        credited = _chargeComplaintFineFor(guardian, complaintPenalty, funded);
+        // Evaluate both actions, even when the first retained a funded credit.
+        if (_checkSeriousPenaltyFor(guardian, stats, funded)) credited = true;
     }
 
     function submitPreComplaint(address guardian, address reporter, uint8 reasonCode) external onlyAuthorizedProtocol {
@@ -936,6 +981,12 @@ contract ReputationManager is FileTrustOwnable {
     }
 
     function _checkSeriousPenalty(address guardian, GuardianStats storage stats) internal {
+        _checkSeriousPenaltyFor(guardian, stats, false);
+    }
+
+    function _checkSeriousPenaltyFor(address guardian, GuardianStats storage stats, bool funded)
+        private returns (bool credited)
+    {
         if (stats.penaltyPoints >= seriousPenaltyThreshold) {
             emit SeriousPenaltyTriggered(
                 guardian,
@@ -956,7 +1007,11 @@ contract ReputationManager is FileTrustOwnable {
                 amount -= used;
                 emit ComplaintFineCredited(guardian, used);
             }
-            _slashIfConfigured(guardian, amount);
+            if (funded && stakingManager != address(0) && amount > 0 && _hasStake(guardian)) {
+                (, credited) = IStakingManager(stakingManager).slashGuardianPenaltyWithCredit(guardian, amount, false);
+            } else {
+                _slashIfConfigured(guardian, amount);
+            }
         }
     }
 
@@ -964,11 +1019,20 @@ contract ReputationManager is FileTrustOwnable {
     ///      the value of this complaint's `points`, as credit toward their slash. A Guardian
     ///      with no stake pays nothing and earns no credit (see _hasStake).
     function _chargeComplaintFine(address guardian, uint32 points) private {
+        _chargeComplaintFineFor(guardian, points, false);
+    }
+
+    function _chargeComplaintFineFor(address guardian, uint32 points, bool funded) private returns (bool credited) {
         uint256 fine = verifiedDkgComplaintSlashWei;
-        if (stakingManager == address(0) || fine == 0) return;
-        uint256 paid = _hasStake(guardian)
-            ? IStakingManager(stakingManager).slashGuardianPenalty(guardian, fine, address(0))
-            : 0;
+        if (stakingManager == address(0) || fine == 0) return false;
+        uint256 paid;
+        if (_hasStake(guardian)) {
+            if (funded) {
+                (paid, credited) = IStakingManager(stakingManager).slashGuardianPenaltyWithCredit(guardian, fine, true);
+            } else {
+                paid = IStakingManager(stakingManager).slashGuardianPenalty(guardian, fine, address(0));
+            }
+        }
         uint256 value = uint256(points) * SLASH_UNIT;
         uint256 credit = paid < value ? paid : value;
         if (credit != 0) complaintFineCreditWei[guardian] += credit;
