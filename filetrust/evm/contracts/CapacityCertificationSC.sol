@@ -28,12 +28,19 @@ pragma solidity ^0.8.37;
 /// @notice The reciprocal edge this contract verifies before accepting its authority.
 interface ICapacityProofBinding_CC {
     function certificationContract() external view returns (address);
+    function storageProof() external view returns (address);
 }
 
-/// @notice CapacityProofSC's running totals of a keeper's proven space.
-interface ICapacityProofTotals_CC {
-    function provedCapacityFreeBytes(address vk) external view returns (uint64);
-    function provedDataUsedBytes(address vk) external view returns (uint64);
+interface ILogicalBackingSource_CC {
+    function getPartitionReleaseState(bytes32 key) external view returns (
+        address vk, uint8 kind, bool active, uint64 contentVersion,
+        bytes32 contentHash, uint64 committedBytes,
+        uint64 registrationNonce, uint64 transitionNonce
+    );
+    function getPartitionSectorRoots(bytes32 key) external view returns (bytes32[] memory);
+    function getPartitionPieceCommitments(bytes32 key) external view returns (bytes32[] memory);
+    function getPartitionBlockCounts(bytes32 key) external view returns (uint32[] memory);
+    function zkBlockSizeBytes() external view returns (uint32);
 }
 
 /// @notice The one RewardManager entry this contract calls.
@@ -45,16 +52,18 @@ interface IRewardManager_CC {
 /// @notice Sole owner of rolling per-partition capacity certification and its aggregate
 ///         freshness totals (Track G, tagged expiry-slot ring).
 ///
-/// Extracted from CapacityProofSC in G.1A. The certification semantics frozen in G.0/G.1
-/// are unchanged; only their storage location and authority boundary moved.
+/// Extracted from CapacityProofSC in G.1A. M-12 keeps the original per-partition
+/// proof identities and expiry rules, but credits the union of logical backing
+/// instead of summing aliases as independently available space.
 ///
 /// Division of authority — this contract owns:
 ///   * per-partition certification records and their certified identity,
 ///   * the expiry-slot ring and its bucket totals,
 ///   * freshness evaluation and the aggregate certified free/data views.
 ///
-/// CapacityProofSC remains the authority for registered partition identity, accepted-current
-/// proof decisions, historical proof accounting, capacity epochs and epoch completion.
+/// CapacityProofSC remains the authority for registered partition identity,
+/// accepted-current proof decisions, cutoff membership and epoch completion.
+/// This contract owns unique backing contributions, including epoch unions.
 ///
 /// Ring model. A certificate is filed into the bucket for the ABSOLUTE slot at which it
 /// expires, and that absolute slot is stored in the bucket as a generation tag. A bucket
@@ -66,8 +75,8 @@ interface IRewardManager_CC {
 /// effective expiry at or before the true expiry and never more than one slot early: the ring
 /// may under-count, never over-count.
 ///
-/// G.1A scope: SHADOW ACCOUNTING. Nothing here gates upload admission, batching triggers,
-/// epoch membership, proof scheduling or deletion release. Those are G.2–G.6.
+/// Admission consumes these certified totals through the existing G.5 formula.
+/// Raw proof workload and unique eligible capacity are deliberately distinct.
 contract CapacityCertificationSC {
     uint8 public constant PARTITION_KIND_DATA = 1;
     uint8 public constant PARTITION_KIND_CAPACITY = 2;
@@ -91,6 +100,8 @@ contract CapacityCertificationSC {
     error BadPartitionKind();
     error ZeroVaultKeeper();
     error InsufficientGasForReward();
+    error UnknownBackingVersion();
+    error InconsistentBackingSize();
 
     /// @notice One rolling certificate per partition key.
     /// @dev `certifiedExpirySlot` is an ABSOLUTE slot, not a ring index; 0 means never
@@ -135,6 +146,44 @@ contract CapacityCertificationSC {
     mapping(bytes32 => PartitionCertification) public partitionCertifications;
     mapping(address => mapping(uint16 => CertificationBucket)) public certificationBuckets;
 
+    // M-12: proof manifests retain their original bytes and identities. Capacity
+    // credit is a separate union of authenticated (VK, root, piece commitment)
+    // backing. File owners, requesters and access identifiers are never stored.
+    struct Backing {
+        address vk;
+        uint64 bytesCount;
+        uint32 capacityReferences;
+        uint32 dataReferences;
+        uint32 provedCapacityReferences;
+        uint32 provedDataReferences;
+        uint64 capacityExpiry;
+        uint64 dataExpiry;
+        uint64 contributionSlot;
+        uint8 registeredKind;
+        uint8 provedKind;
+        uint8 contributionKind;
+    }
+    struct BackingVersion {
+        address vk;
+        uint8 kind;
+        bool proved;
+        uint64 rawBytes;
+        bytes32[] keys;
+    }
+    struct SlotReferences { uint32 capacity; uint32 data; }
+    mapping(bytes32 => Backing) private _backings;
+    mapping(bytes32 => BackingVersion) private _backingVersions;
+    mapping(bytes32 => bytes32) private _currentBackingVersion;
+    mapping(bytes32 => mapping(uint64 => SlotReferences)) private _backingSlots;
+    // Registered free/data, proved free/data. These are unique credited bytes.
+    mapping(address => uint64[4]) private _backingTotals;
+    mapping(address => mapping(uint64 => uint64[2])) private _epochBackingTotals;
+    mapping(bytes32 => uint8) private _epochBackingKind;
+
+    function backingTotals(address vk) external view returns (uint64[4] memory) {
+        return _backingTotals[vk];
+    }
+
     event CapacityProofBound(address indexed capacityProof);
     event RewardManagerBound(address indexed rewardManager);
     event PartitionCertified(
@@ -172,7 +221,7 @@ contract CapacityCertificationSC {
     ///      candidate that does not already point back at this contract. After this
     ///      returns there is no path — administrative or otherwise — to replace the
     ///      authority or alter ring geometry.
-    function bindCapacityProof(address capacityProof) external {
+    function bindCapacityProof(address capacityProof) public {
         if (msg.sender != owner) revert NotOwner();
         if (capacityProofSC != address(0)) revert AlreadyBound();
         if (capacityProof == address(0) || capacityProof.code.length == 0) revert InvalidAuthority();
@@ -227,16 +276,21 @@ contract CapacityCertificationSC {
         uint64 contentVersion,
         bytes32 contentHash,
         uint64 committedBytes
-    ) external onlyCapacityProof {
+    ) public virtual onlyCapacityProof returns (uint64[4] memory) {
         if (!active) revert InactiveIdentity();
         if (kind != PARTITION_KIND_CAPACITY && kind != PARTITION_KIND_DATA) revert BadPartitionKind();
         if (vk == address(0)) revert ZeroVaultKeeper();
+        bytes32 versionKey = keccak256(abi.encodePacked(partitionKey, contentVersion, contentHash));
+        BackingVersion storage version = _backingVersions[versionKey];
+        if (_currentBackingVersion[partitionKey] != versionKey || version.vk != vk ||
+            version.kind != kind || version.rawBytes != committedBytes) revert UnknownBackingVersion();
 
         PartitionCertification storage record = partitionCertifications[partitionKey];
         uint64 currentSlot = _currentSlot();
 
-        // 1. withdraw the previous contribution FIRST, including when the refresh lands in
-        //    the same expiry slot — replacement, never accumulation.
+        uint64 oldSlot = record.certifiedExpirySlot;
+        // Partition counts remain proof metadata. Byte buckets below count the
+        // union of backing, including when several partitions certify it.
         _withdraw(record);
 
         // 2. open or reuse the target generation
@@ -252,10 +306,20 @@ contract CapacityCertificationSC {
             bucket.expirySlot = newSlot;
         }
 
-        // 3. add
-        if (kind == PARTITION_KIND_CAPACITY) bucket.certifiedFreeBytes += committedBytes;
-        else bucket.certifiedDataBytes += committedBytes;
         bucket.partitionCount += 1;
+
+        for (uint256 i = 0; i < version.keys.length; i++) {
+            bytes32 key = version.keys[i];
+            Backing storage backing = _backings[key];
+            if (oldSlot != 0) _changeCertificate(key, kind, oldSlot, false);
+            if (!version.proved) {
+                if (kind == PARTITION_KIND_CAPACITY) backing.provedCapacityReferences += 1;
+                else backing.provedDataReferences += 1;
+            }
+            _changeCertificate(key, kind, newSlot, true);
+            _rebalance(key);
+        }
+        version.proved = true;
 
         bytes32 identityHash = certificationIdentityHash(
             partitionKey, kind, active, contentVersion, contentHash, committedBytes
@@ -269,11 +333,12 @@ contract CapacityCertificationSC {
 
         emit PartitionCertified(partitionKey, vk, kind, committedBytes, newSlot, identityHash);
         _creditProvenSpace(vk);
+        return _backingTotals[vk];
     }
 
     /// @dev Pays the keeper for its proven space through RewardManager.creditVKCapacity,
     ///      inside the proof transaction the keeper already sends. The space is read from
-    ///      CapacityProofSC's running totals -- two storage reads, already updated for this
+    ///      this contract's unique running totals, already updated for this
     ///      proof -- not summed over the ring, which would cost a read per ring bucket on
     ///      every proof. The reward call gets a fixed gas budget that is checked first: a
     ///      reward swallowed by the catch when gas runs short would let a sender's gas
@@ -282,8 +347,8 @@ contract CapacityCertificationSC {
     function _creditProvenSpace(address vk) private {
         address rm = rewardManager;
         if (rm == address(0)) return;
-        ICapacityProofTotals_CC proof = ICapacityProofTotals_CC(capacityProofSC);
-        uint256 proven = uint256(proof.provedCapacityFreeBytes(vk)) + uint256(proof.provedDataUsedBytes(vk));
+        uint64[4] storage totals = _backingTotals[vk];
+        uint256 proven = uint256(totals[2]) + uint256(totals[3]);
         if (gasleft() < CAPACITY_REWARD_GAS + 10_000) revert InsufficientGasForReward();
         try IRewardManager_CC(rm).creditVKCapacity{gas: CAPACITY_REWARD_GAS}(vk, proven) {} catch {}
     }
@@ -292,17 +357,32 @@ contract CapacityCertificationSC {
     /// @dev The subtraction uses this contract's OWN stored record — old vk, old kind, old
     ///      bytes, old expiry slot — never a caller-supplied value, so a caller cannot
     ///      withdraw an amount the ring never received.
-    function invalidatePartition(bytes32 partitionKey) external onlyCapacityProof {
+    function invalidatePartition(bytes32 partitionKey) public virtual onlyCapacityProof returns (uint64[4] memory) {
         PartitionCertification storage record = partitionCertifications[partitionKey];
-        if (record.certifiedExpirySlot == 0) return;    // never certified — nothing to undo
-        address vk = record.vk;
+        BackingVersion storage previous = _backingVersions[_currentBackingVersion[partitionKey]];
+        uint64 oldSlot = record.certifiedExpirySlot;
+        for (uint256 i = 0; i < previous.keys.length; i++) {
+            bytes32 key = previous.keys[i];
+            Backing storage backing = _backings[key];
+            if (oldSlot != 0) _changeCertificate(key, previous.kind, oldSlot, false);
+            if (previous.kind == PARTITION_KIND_CAPACITY) {
+                backing.capacityReferences -= 1;
+                if (previous.proved) backing.provedCapacityReferences -= 1;
+            } else {
+                backing.dataReferences -= 1;
+                if (previous.proved) backing.provedDataReferences -= 1;
+            }
+            _rebalance(key);
+        }
         _withdraw(record);
+        if (oldSlot != 0) emit PartitionCertificationInvalidated(partitionKey, record.vk);
         record.provedAt = 0;
         record.certifiedExpirySlot = 0;
         record.certifiedBytes = 0;
         record.certifiedKind = 0;
         record.certifiedIdentityHash = bytes32(0);
-        emit PartitionCertificationInvalidated(partitionKey, vk);
+        address vk = _registerBackingVersion(partitionKey);
+        return _backingTotals[vk];
     }
 
     /// @dev Withdraw a record's live contribution from the generation that actually holds it.
@@ -313,13 +393,158 @@ contract CapacityCertificationSC {
         if (oldSlot == 0) return;                                   // never certified
         CertificationBucket storage bucket = _bucket(record.vk, oldSlot);
         if (bucket.expirySlot != oldSlot) return;                   // generation superseded
-        if (record.certifiedKind == PARTITION_KIND_CAPACITY) {
-            bucket.certifiedFreeBytes -= record.certifiedBytes;
-        } else {
-            bucket.certifiedDataBytes -= record.certifiedBytes;
-        }
         if (bucket.partitionCount == 0) revert CertificationCountUnderflow();
         bucket.partitionCount -= 1;
+    }
+
+    function _registerBackingVersion(bytes32 partitionKey) private returns (address vk) {
+        ILogicalBackingSource_CC source = ILogicalBackingSource_CC(
+            ICapacityProofBinding_CC(capacityProofSC).storageProof()
+        );
+        uint8 kind;
+        bool active;
+        uint64 contentVersion;
+        bytes32 contentHash;
+        uint64 rawBytes;
+        (vk, kind, active, contentVersion, contentHash, rawBytes,,) =
+            source.getPartitionReleaseState(partitionKey);
+        if (vk == address(0)) revert ZeroVaultKeeper();
+        delete _currentBackingVersion[partitionKey];
+        if (!active) return vk;
+        bytes32 versionKey = keccak256(abi.encodePacked(partitionKey, contentVersion, contentHash));
+        BackingVersion storage version = _backingVersions[versionKey];
+        if (version.vk != address(0)) revert UnknownBackingVersion();
+        version.vk = vk;
+        version.kind = kind;
+        version.rawBytes = rawBytes;
+        _currentBackingVersion[partitionKey] = versionKey;
+        bytes32[] memory roots = source.getPartitionSectorRoots(partitionKey);
+        bytes32[] memory pieces = source.getPartitionPieceCommitments(partitionKey);
+        uint32[] memory counts = source.getPartitionBlockCounts(partitionKey);
+        uint32 blockBytes = source.zkBlockSizeBytes();
+        for (uint256 i = 0; i < roots.length; i++) {
+            bytes32 key = keccak256(abi.encode(vk, roots[i], pieces[i]));
+            bool duplicate;
+            for (uint256 j = 0; j < version.keys.length; j++) {
+                if (version.keys[j] == key) { duplicate = true; break; }
+            }
+            Backing storage backing = _backings[key];
+            uint64 bytesCount = uint64(counts[i]) * uint64(blockBytes);
+            if (backing.vk == address(0)) {
+                backing.vk = vk;
+                backing.bytesCount = bytesCount;
+            } else if (backing.bytesCount != bytesCount) revert InconsistentBackingSize();
+            if (duplicate) continue; // Real aliases stay in the authenticated manifest.
+            version.keys.push(key);
+            if (kind == PARTITION_KIND_CAPACITY) backing.capacityReferences += 1;
+            else backing.dataReferences += 1;
+            _rebalance(key);
+        }
+    }
+
+    /// @dev The only scan is bounded by the existing certification ring size.
+    /// No scan over partitions, historical versions or all VKs is required.
+    function _changeCertificate(bytes32 key, uint8 kind, uint64 slot, bool add) private {
+        SlotReferences storage refs = _backingSlots[key][slot];
+        Backing storage backing = _backings[key];
+        bool capacity = kind == PARTITION_KIND_CAPACITY;
+        if (add) {
+            if (capacity) refs.capacity += 1;
+            else refs.data += 1;
+        } else {
+            if (capacity) refs.capacity -= 1;
+            else refs.data -= 1;
+        }
+        uint64 best = capacity ? backing.capacityExpiry : backing.dataExpiry;
+        if (add && slot > best) best = slot;
+        if (!add && slot == best && (capacity ? refs.capacity : refs.data) == 0) {
+            uint64 previous = best;
+            best = 0;
+            uint64 nowSlot = _currentSlot();
+            for (uint64 i = 1; i < uint64(ringSize) && i < previous; i++) {
+                uint64 candidate = previous - i;
+                if (candidate <= nowSlot) break;
+                SlotReferences storage other = _backingSlots[key][candidate];
+                if ((capacity ? other.capacity : other.data) != 0) {
+                    best = candidate;
+                    break;
+                }
+            }
+        }
+        if (capacity) backing.capacityExpiry = best;
+        else backing.dataExpiry = best;
+        if (refs.capacity == 0 && refs.data == 0) delete _backingSlots[key][slot];
+    }
+
+    function _moveTotal(uint64[4] storage totals, uint8 from, uint8 to, uint256 offset, uint64 amount) private {
+        if (from == to) return;
+        if (from != 0) totals[offset + (from == PARTITION_KIND_CAPACITY ? 0 : 1)] -= amount;
+        if (to != 0) totals[offset + (to == PARTITION_KIND_CAPACITY ? 0 : 1)] += amount;
+    }
+
+    function _rebalance(bytes32 key) private {
+        Backing storage backing = _backings[key];
+        // An active data reference consumes the backing; a capacity alias must
+        // never advertise the very same content as free space at the same time.
+        uint8 registeredKind = backing.dataReferences != 0 ? PARTITION_KIND_DATA :
+            (backing.capacityReferences != 0 ? PARTITION_KIND_CAPACITY : 0);
+        uint8 provedKind = registeredKind == PARTITION_KIND_DATA ?
+            (backing.provedDataReferences != 0 ? PARTITION_KIND_DATA : 0) :
+            (registeredKind == PARTITION_KIND_CAPACITY && backing.provedCapacityReferences != 0 ?
+                PARTITION_KIND_CAPACITY : 0);
+        uint64[4] storage totals = _backingTotals[backing.vk];
+        _moveTotal(totals, backing.registeredKind, registeredKind, 0, backing.bytesCount);
+        _moveTotal(totals, backing.provedKind, provedKind, 2, backing.bytesCount);
+        backing.registeredKind = registeredKind;
+        backing.provedKind = provedKind;
+        uint64 expiry = registeredKind == PARTITION_KIND_DATA ? backing.dataExpiry : backing.capacityExpiry;
+        uint8 certifiedKind = expiry > _currentSlot() ? registeredKind : 0;
+        if (certifiedKind == backing.contributionKind &&
+            (certifiedKind == 0 || expiry == backing.contributionSlot)) return;
+        if (backing.contributionKind != 0) {
+            CertificationBucket storage old = _bucket(backing.vk, backing.contributionSlot);
+            if (old.expirySlot == backing.contributionSlot) {
+                if (backing.contributionKind == PARTITION_KIND_CAPACITY) old.certifiedFreeBytes -= backing.bytesCount;
+                else old.certifiedDataBytes -= backing.bytesCount;
+            }
+        }
+        backing.contributionKind = certifiedKind;
+        backing.contributionSlot = certifiedKind == 0 ? 0 : expiry;
+        if (certifiedKind != 0) {
+            CertificationBucket storage bucket = _bucket(backing.vk, expiry);
+            if (bucket.expirySlot != expiry) {
+                if (bucket.expirySlot > _currentSlot()) revert CertificationGenerationLive();
+                bucket.expirySlot = expiry;
+                bucket.certifiedFreeBytes = 0;
+                bucket.certifiedDataBytes = 0;
+                bucket.partitionCount = 0;
+            }
+            if (certifiedKind == PARTITION_KIND_CAPACITY) bucket.certifiedFreeBytes += backing.bytesCount;
+            else bucket.certifiedDataBytes += backing.bytesCount;
+        }
+    }
+
+    /// @notice Union of accepted immutable cutoff members, independent of the
+    /// current registration. Called only after CapacityProofSC's original
+    /// cutoff, authority, round and once-per-version checks have succeeded.
+    function countEpochVersion(bytes32 versionKey, uint64 epochId)
+        external onlyCapacityProof returns (uint64 freeBytes, uint64 dataBytes)
+    {
+        BackingVersion storage version = _backingVersions[versionKey];
+        if (version.vk == address(0)) revert UnknownBackingVersion();
+        uint64[2] storage totals = _epochBackingTotals[version.vk][epochId];
+        for (uint256 i = 0; i < version.keys.length; i++) {
+            bytes32 backingKey = version.keys[i];
+            bytes32 eventKey = keccak256(abi.encode(version.vk, epochId, backingKey));
+            uint8 previous = _epochBackingKind[eventKey];
+            if (previous == PARTITION_KIND_DATA || previous == version.kind) continue;
+            uint64 amount = _backings[backingKey].bytesCount;
+            if (previous == PARTITION_KIND_CAPACITY) totals[0] -= amount;
+            if (version.kind == PARTITION_KIND_CAPACITY) totals[0] += amount;
+            else totals[1] += amount;
+            _epochBackingKind[eventKey] = version.kind;
+        }
+        return (totals[0], totals[1]);
     }
 
     function _bucket(address vk, uint64 absoluteSlot)
