@@ -76,8 +76,9 @@ interface ICapacityCertification_CP {
         uint64 contentVersion,
         bytes32 contentHash,
         uint64 committedBytes
-    ) external;
-    function invalidatePartition(bytes32 partitionKey) external;
+    ) external returns (uint64[4] memory);
+    function invalidatePartition(bytes32 partitionKey) external returns (uint64[4] memory);
+    function countEpochVersion(bytes32 versionKey, uint64 epochId) external returns (uint64, uint64);
     function certificationIdentityHash(
         bytes32 partitionKey,
         uint8 kind,
@@ -217,11 +218,10 @@ contract CapacityProofSC {
     mapping(address => uint64) public declaredCapacity;
     mapping(address => uint64) public registeredCapacityFreeBytes;
     mapping(address => uint64) public registeredDataUsedBytes;
-    /// @dev Sum of min(last proved bytes, current registered bytes) per active
-    ///      capacity partition. This permits immutable snapshots to remain a
-    ///      conservative baseline while a smaller live successor is prepared.
+    /// @dev Unique logical backing with an accepted exact-current proof.
+    ///      Aliases share credit; raw per-partition proof bytes remain in accounts.
     mapping(address => uint64) public provedCapacityFreeBytes;
-    /// @dev Only exact-current data versions contribute here.
+    /// @dev Unique exact-current data backing, which cannot also count as free.
     mapping(address => uint64) public provedDataUsedBytes;
     mapping(address => uint64) public quoteReservedBytes;
     mapping(address => uint64) public allocatedStoredBytes;
@@ -244,6 +244,8 @@ contract CapacityProofSC {
     mapping(bytes32 => PartitionVersionAccount) private partitionVersionAccounts;
     mapping(bytes32 => bytes32) private deletionPartitionKeys;
     mapping(bytes32 => uint64) private deletionAfterContentVersions;
+    /// @dev Raw authenticated work, distinct from unique credited aggregates.
+    mapping(address => uint64) private rawManifestBytes;
 
     event VaultKeeperRegistrySet(address indexed registry);
     event StorageProofSet(address indexed storageProof);
@@ -702,22 +704,10 @@ contract CapacityProofSC {
         if (unchanged) return;
 
         if (existed) {
-            _subtractRegistered(account.vk, account.kind, account.registeredBytes, account.active);
-            if (account.active) activePartitionCount[vk] -= 1;
-            if (account.provedBytes > 0) {
-                if (account.kind == PARTITION_KIND_CAPACITY) {
-                    _subtractCapacityBacking(vk, account.provedBytes);
-                } else {
-                    _subtractDataProof(vk, account.provedBytes);
-                }
+            if (account.active) {
+                rawManifestBytes[vk] -= account.registeredBytes;
+                activePartitionCount[vk] -= 1;
             }
-            // G.1A: drop the external certification strictly BEFORE the registration fields
-            // below are overwritten. The certification contract subtracts using its OWN stored
-            // record (old vk, kind, bytes and expiry slot), so nothing here needs to survive
-            // the overwrite. Reached only on a genuine change — the `unchanged` early return
-            // above skips identical re-registration. A revert inside propagates and reverts
-            // this entire registration; no partial divergence between the two contracts.
-            ICapacityCertification_CP(certificationContract).invalidatePartition(partitionKey);
         }
 
         uint64 registrationNonce =
@@ -758,8 +748,15 @@ contract CapacityProofSC {
         account.registrationNonce = registrationNonce;
         account.versionAccountKey = active ? versionKey : bytes32(0);
 
-        _addRegistered(vk, kind, account.registeredBytes, active);
-        if (active) activePartitionCount[vk] += 1;
+        if (active) {
+            rawManifestBytes[vk] += account.registeredBytes;
+            activePartitionCount[vk] += 1;
+        }
+        // The helper withdraws using its own old manifest and registers the
+        // canonical successor, including FIRST registration. Both ledgers and
+        // StorageProofSC roll back together on any failure.
+        _applyBackingTotals(vk,
+            ICapacityCertification_CP(certificationContract).invalidatePartition(partitionKey));
 
         emit PartitionCapacityRegistered(
             partitionKey, vk, kind, contentVersion, contentHash, account.registeredBytes, active
@@ -795,30 +792,18 @@ contract CapacityProofSC {
             current.versionAccountKey == versionKey && current.vk == vk &&
             current.kind == kind && current.registeredBytes == provedBytes;
         if (acceptedAsCurrent) {
-            if (current.provedBytes > 0) {
-                if (kind == PARTITION_KIND_CAPACITY) {
-                    _subtractCapacityBacking(vk, current.provedBytes);
-                } else {
-                    _subtractDataProof(vk, current.provedBytes);
-                }
-            }
             current.provedVersion = contentVersion;
             current.provedContentHash = contentHash;
             current.provedBytes = provedBytes;
             current.provedRound = proofRound;
-            if (kind == PARTITION_KIND_CAPACITY) {
-                provedCapacityFreeBytes[vk] += provedBytes;
-            } else {
-                provedDataUsedBytes[vk] += provedBytes;
-            }
             // G.1A: certify externally, and only for the EXACT current identity. A stale or
             // superseded proof takes the `acceptedAsCurrent == false` path and never reaches
             // this call, so it stays historically recorded without adding certified capacity.
             // The call shares this transaction with the proof accounting above: either both
             // land or the whole submission reverts.
-            ICapacityCertification_CP(certificationContract).certifyPartition(
+            _applyBackingTotals(vk, ICapacityCertification_CP(certificationContract).certifyPartition(
                 vk, partitionKey, kind, true, contentVersion, contentHash, provedBytes
-            );
+            ));
         }
         uint64 beforeCount = proofEpochs[vk].provenPartitions;
         uint64 sequence = _countVerifiedVersion(versionAccount, proofRound, proofEpochId);
@@ -871,7 +856,9 @@ contract CapacityProofSC {
                 "CP: manifest below declared");
         require(registeredTotal <= uint256(declared) + permittedOverhead,
                 "CP: manifest overhead too big");
-        uint64 registeredBytes = uint64(registeredTotal);
+        // Every original member must still prove its exact raw manifest, even
+        // if several members refer to the same credited backing.
+        uint64 registeredBytes = rawManifestBytes[msg.sender];
         uint32 expectedPartitions = activePartitionCount[msg.sender];
         require(expectedPartitions > 0, "CP: empty manifest");
 
@@ -985,9 +972,12 @@ contract CapacityProofSC {
         if (
             !epoch.active || epoch.invalidated ||
             epoch.provenPartitions != epoch.expectedPartitions ||
-            epoch.provenBytes != epoch.expectedBytes ||
-            epoch.provenBytes < declaredCapacity[vk]
+            epoch.provenBytes != epoch.expectedBytes
         ) {
+            return sequence;
+        }
+        if (uint256(epoch.provenFreeBytes) + epoch.provenDataBytes < declaredCapacity[vk]) {
+            _abortProofEpoch(vk, epoch.epochId);
             return sequence;
         }
         epoch.active = false;
@@ -1030,11 +1020,10 @@ contract CapacityProofSC {
         versionAccount.countedProofEpoch = epoch.epochId;
         epoch.provenPartitions += 1;
         epoch.provenBytes += versionAccount.registeredBytes;
-        if (versionAccount.kind == PARTITION_KIND_CAPACITY) {
-            epoch.provenFreeBytes += versionAccount.registeredBytes;
-        } else {
-            epoch.provenDataBytes += versionAccount.registeredBytes;
-        }
+        (epoch.provenFreeBytes, epoch.provenDataBytes) =
+            ICapacityCertification_CP(certificationContract).countEpochVersion(
+                keccak256(abi.encodePacked(versionAccount.partitionKey,
+                    versionAccount.contentVersion, versionAccount.contentHash)), epoch.epochId);
         sequence = _tryCompleteProofEpoch(vk);
     }
 
@@ -1318,28 +1307,10 @@ contract CapacityProofSC {
             : account.registeredBytes;
     }
 
-    function _addRegistered(address vk, uint8 kind, uint64 amount, bool active) internal {
-        if (!active || amount == 0) return;
-        if (kind == PARTITION_KIND_CAPACITY) registeredCapacityFreeBytes[vk] += amount;
-        else registeredDataUsedBytes[vk] += amount;
-    }
-
-    function _subtractRegistered(address vk, uint8 kind, uint64 amount, bool active) internal {
-        if (!active || amount == 0) return;
-        if (kind == PARTITION_KIND_CAPACITY) {
-            registeredCapacityFreeBytes[vk] -= amount;
-        } else {
-            registeredDataUsedBytes[vk] -= amount;
-        }
-    }
-
-    function _subtractCapacityBacking(address vk, uint64 amount) internal {
-        if (amount == 0) return;
-        provedCapacityFreeBytes[vk] -= amount;
-    }
-
-    function _subtractDataProof(address vk, uint64 amount) internal {
-        if (amount == 0) return;
-        provedDataUsedBytes[vk] -= amount;
+    function _applyBackingTotals(address vk, uint64[4] memory totals) private {
+        registeredCapacityFreeBytes[vk] = totals[0];
+        registeredDataUsedBytes[vk] = totals[1];
+        provedCapacityFreeBytes[vk] = totals[2];
+        provedDataUsedBytes[vk] = totals[3];
     }
 }
