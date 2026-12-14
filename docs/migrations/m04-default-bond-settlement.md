@@ -54,7 +54,7 @@ bind the authenticated timeout resolver.
 ## Unchanged timing and economic rules
 
 Default settlement begins strictly after `finalizeBy`; normal finalization is
-still allowed at that timestamp. V2 can admit registration until an original
+still allowed at that timestamp. The pre-B-02 V2 generation can admit registration until an original
 registration deadline later than `finalizeBy`. A transfer that uses that later
 window may therefore enter bond-default service without ever offering a later
 funding window. This usability difference is explicit; neither deadline is
@@ -63,3 +63,6 @@ extended here. Applications should present the original two deadlines distinctly
 No pricing, penalty, compensation, proof circuit, verification key, public input,
 capacity formula or PRE economic parameter changes. E-01 PRE funding gas and
 E-02 PRE expiry gas/compensation remain separate pending economic reviews.
+
+New generations additionally apply [B-02](v2-bond-funding-window.md) at V2 bond creation.
+The historical timing discussion above continues to describe the original M-04 generation.

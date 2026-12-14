@@ -592,8 +592,10 @@ contract VKEscrow is FileTrustDeprecatable {
         uint64 registrationDeadline
     ) external payable {
         _validateRegistrationDeadline(serviceEnd, registrationDeadline);
-        uint64 finalizeBy = uint64(block.timestamp) + finalizeRegistrationTimeoutSeconds;
-        if (finalizeBy > registrationDeadline) finalizeBy = registrationDeadline;
+        // B-02: new V2 bonds reserve the configured funding window after the
+        // signed registration deadline, without extending the service term.
+        uint64 finalizeBy = registrationDeadline + finalizeRegistrationTimeoutSeconds;
+        require(finalizeBy < serviceEnd, "VKEscrow: funding deadline reaches service end");
         _depositOne(
             paymentCommitment, sizeCommitment, linkCommitment, serviceEnd,
             msg.value, msg.sender, false, finalizeBy, registrationDeadline
