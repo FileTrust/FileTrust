@@ -28,6 +28,8 @@ pragma solidity ^0.8.37;
 import "./governance/FileTrustOwnable.sol";
 import {FileTrustDeprecatable} from "./governance/FileTrustDeprecatable.sol";
 
+import "./PreContextTypes.sol";
+
 interface IGuardianRegistryFT {
     function isActiveGuardian(address guardian) external view returns (bool);
     function getGuardianAvailability(address guardian) external view returns (uint256 maxServiceDays, bool unlimited, bool exists);
@@ -41,6 +43,11 @@ interface IDkgLifecycleFT {
     function dkgKeyGenDeadline() external view returns (uint64);
     function hasPendingV2Refresh(bytes32 fileId) external view returns (bool);
     function getV2Key(bytes32 fileId) external view returns (bool, bool, address, uint8, uint8, uint32, uint32, uint256, uint256);
+}
+
+interface IPossessionKeyFT {
+    function getV2Key(bytes32) external view returns (bool,bool,address,uint8,uint8,uint32,uint32,uint256,uint256);
+    function getV2SharePublicKeyFull(bytes32,uint32,uint32,uint8) external view returns (bool,address,uint8,uint256,uint256);
 }
 
 contract AccessControlFT is FileTrustOwnable, FileTrustDeprecatable {
@@ -193,6 +200,9 @@ contract AccessControlFT is FileTrustOwnable, FileTrustDeprecatable {
     event ReencRequestForFileCleared(bytes32 indexed fileId, address indexed requester);
 
     // OZ v5 style Ownable
+    mapping(address => mapping(uint256 => PreContextTypes.Execution)) private _preContexts;
+    mapping(address => uint256) private _pendingPreObligations;
+
     constructor() Ownable(msg.sender) {}
 
     // ---------------------------------------------------------------------
@@ -897,4 +907,135 @@ contract AccessControlFT is FileTrustOwnable, FileTrustDeprecatable {
             }
         }
     }
+    /// @notice Current authoritative custody context; no cached key establishes eligibility.
+    function possessionShareContext(address coordinator, bytes32 policyId, address guardian)
+        external view returns (bool eligible, uint32 epoch, uint32 version, uint8 index, uint256 x, uint256 y)
+    {
+        FileAccessPolicy storage p = _filePolicies[policyId];
+        if (!p.exists || !p.active) return (false,0,0,0,0,0);
+        for (uint256 i; i < p.selectedGuardians.length; ++i) {
+            if (p.selectedGuardians[i] == guardian) { index = uint8(i + 1); break; }
+        }
+        if (index == 0) return (false,0,0,0,0,0);
+        (bool exists, bool finalized,,,,uint32 keyEpoch,uint32 shareVersion,,) = IPossessionKeyFT(coordinator).getV2Key(policyId);
+        if (!exists || !finalized) return (false,0,0,0,0,0);
+        epoch = keyEpoch; version = shareVersion;
+        (bool found,address owner,uint8 storedIndex,uint256 px,uint256 py) =
+            IPossessionKeyFT(coordinator).getV2SharePublicKeyFull(policyId,epoch,version,index);
+        return (found && owner == guardian && storedIndex == index,epoch,version,index,px,py);
+    }
+
+    function preparationDigest(address protocol,bytes32 fileId) external view returns (bytes32 digest) {
+        address coordinator = IPreProtocolContext(protocol).coordinator();
+        (bool ok,bytes memory raw) = coordinator.staticcall(abi.encodeWithSelector(IPossessionKeyFT.getV2Key.selector,fileId));
+        require(ok);
+        (,,,,uint8 n,uint32 epoch,uint32 version,,) = abi.decode(raw,(bool,bool,address,uint8,uint8,uint32,uint32,uint256,uint256));
+        FileAccessPolicy storage p = _filePolicies[fileId];
+        digest = keccak256(abi.encode(protocol,telgV2,coordinator,IPreProtocolContext(protocol).v2PrePartialVerifier(),
+            raw,p.active,p.threshold,p.mode,p.selectedGuardians));
+        for (uint8 i = 1; i <= n; ++i) {
+            (bool found,address guardian,uint8 index,uint256 x,uint256 y) =
+                IPossessionKeyFT(coordinator).getV2SharePublicKeyFull(fileId,epoch,version,i);
+            digest = keccak256(abi.encode(digest,found,guardian,index,x,y));
+        }
+    }
+
+    /// @dev Admission is called only through the current PRE contract by the
+    /// vault's atomic first-funding callback. A failed full-funding check rolls
+    /// this snapshot and every original stake obligation back with the deposit.
+    function capturePreContext(uint256 id) external {
+        require(msg.sender == telgV2);
+        IPreProtocolContext pre = IPreProtocolContext(msg.sender);
+        address vault = pre.dataVault();
+        PreContextTypes.Execution storage c = _preContexts[vault][id];
+        require(!c.exists);
+        (address requester,bool requestExists,uint32 epoch,uint32 preparedVersion,bytes32 fileId,uint256 batchId,,,,) =
+            IPreVaultContext(vault).accessRequests(id);
+        FileAccessPolicy storage p = _filePolicies[fileId];
+        require(requestExists && p.exists && p.active && p.mode == DkgMode.ZKDKG_V2 &&
+            _requesterForFile[fileId][requester]);
+        c.protocol = msg.sender;
+        c.coordinator = pre.coordinator();
+        c.dispute = pre.disputeManager();
+        c.verifier = pre.v2PrePartialVerifier();
+        c.rewards = pre.rewardManager();
+        c.reputation = pre.reputationManager();
+        c.staking = pre.stakingManager();
+        c.shareProof = pre.guardianShareProof();
+        c.registry = guardianRegistry;
+        c.workReward = pre.guardianWorkReward();
+        c.maxInactivity = pre.maxInactivitySeconds();
+        require(c.verifier.code.length != 0 && c.rewards == IPreVaultContext(vault).rewardManager());
+        bool keyExists; bool finalized; uint8 threshold; uint8 n;
+        (keyExists,finalized,,threshold,n,c.epoch,c.version,c.keyX,c.keyY) = IPossessionKeyFT(c.coordinator).getV2Key(fileId);
+        require(keyExists && finalized && c.epoch == epoch &&
+            c.version == preparedVersion &&
+            threshold == p.threshold && n == p.selectedGuardians.length);
+        c.threshold = threshold;
+        IPreRewardsContext rm = IPreRewardsContext(c.rewards);
+        c.pricing = PreContextTypes.Pricing(rm.estimateV2PreEscrow(fileId,batchId),rm.suToWeiRate(),
+            rm.fixedGasPriceWei(),rm.overheadGasV2PreBatchPartial(),rm.preReadyNotUsedSu(),rm.estimatedGasPreRequest());
+        for (uint8 index = 1; index <= n; ++index) {
+            (bool found,address guardian,uint8 storedIndex,uint256 x,uint256 y) =
+                IPossessionKeyFT(c.coordinator).getV2SharePublicKeyFull(fileId,c.epoch,c.version,index);
+            require(found && storedIndex == index && _guardianForFile[fileId][guardian]);
+            for (uint256 j; j < c.shares.length; ++j) require(c.shares[j].guardian != guardian);
+            (uint256 ceiling,) = rm.guardianActionIncentiveSu(guardian,bytes32("V2_PRE_BATCH_PARTIAL"));
+            c.shares.push(PreContextTypes.Share(guardian,x,y,ceiling));
+            _pendingPreObligations[guardian] += 1;
+        }
+        c.exists = true;
+    }
+
+    function getPreContext(address vault,uint256 id) external view returns (PreContextTypes.Execution memory) {
+        return _preContexts[vault][id];
+    }
+
+    function hasPendingPreObligation(address guardian) external view returns (bool) {
+        return _pendingPreObligations[guardian] != 0;
+    }
+
+    function releasePreContext(address vault,uint256 id) external {
+        PreContextTypes.Execution storage c = _preContexts[vault][id];
+        require(c.exists && msg.sender == c.protocol && !c.released);
+        require(IPreRewardsContext(c.rewards).isAccessEscrowComplete(id));
+        c.released = true;
+        for (uint256 i; i < c.shares.length; ++i) _pendingPreObligations[c.shares[i].guardian] -= 1;
+    }
+
+    function clearPreContextIntent(address vault,uint256 id) external {
+        PreContextTypes.Execution storage c = _preContexts[vault][id];
+        require(c.exists && msg.sender == c.protocol);
+        (address requester,,,,bytes32 fileId,,,,,) = IPreVaultContext(vault).accessRequests(id);
+        _reencRequestedForFile[fileId][requester] = false;
+        _reencRequested[requester] = false;
+        emit ReencRequestForFileCleared(fileId,requester);
+        emit ReencRequestCleared(requester);
+    }
+
+    function prePricing(address vault,uint256 id) external view returns (uint256,uint256,uint256,uint256) {
+        PreContextTypes.Execution storage c = _preContexts[vault][id];
+        require(c.exists);
+        return (c.pricing.requiredEscrow,c.pricing.readySu,c.pricing.readySu * c.pricing.rate,c.pricing.requesterGas * c.pricing.gasPrice);
+    }
+
+    function calculatePreReward(address vault,uint256 id,address guardian,bytes32 action,uint256 measuredGas)
+        external view returns (uint256,uint256,uint256,uint256,uint256,uint256,bool,uint256)
+    {
+        PreContextTypes.Execution storage c = _preContexts[vault][id];
+        require(c.exists && action == bytes32("V2_PRE_BATCH_PARTIAL"));
+        bool selected; uint256 ceiling;
+        for (uint256 i; i < c.shares.length; ++i) if (c.shares[i].guardian == guardian) {
+            selected = true; ceiling = c.shares[i].ceilingSu; break;
+        }
+        require(selected);
+        (uint256 units,bool specific) = IPreRewardsContext(c.rewards).guardianActionIncentiveSu(guardian,action);
+        if (units > ceiling) units = ceiling; // Preserve the existing lower-price/quoted-ceiling rule.
+        uint256 overhead = c.pricing.overhead;
+        uint256 reimbursable = measuredGas + overhead;
+        uint256 gasWei = reimbursable * c.pricing.gasPrice;
+        uint256 incentiveWei = units * c.pricing.rate;
+        return (gasWei + incentiveWei,gasWei,incentiveWei,overhead,reimbursable,units,specific,c.pricing.rate);
+    }
+
 }

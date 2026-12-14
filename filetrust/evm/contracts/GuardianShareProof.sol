@@ -35,6 +35,9 @@ interface IAccessControlFT_ShareProof {
         view
         returns (bool exists, bool active, address dataOwner, uint8 threshold, address[] memory guardians);
 
+    function hasPendingPreObligation(address guardian) external view returns (bool);
+    function possessionShareContext(address coordinator, bytes32 policyId, address guardian)
+        external view returns (bool,uint32,uint32,uint8,uint256,uint256);
     function guardianRegistry() external view returns (address);
 }
 
@@ -121,7 +124,13 @@ interface ISharePossessionVerifier {
  * Each Guardian proves at most one randomly selected active policy per proof
  * epoch. The secret share is never stored, emitted, or passed in calldata.
  */
+interface IVersionedPossessionSubmission {
+    function submitSharePossessionProofForBlock(bytes32,uint32,uint256,uint256,uint256,uint256,uint256,
+        SharePossessionGroth16Proof calldata) external returns (bool);
+}
+
 contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
+    error ShareVersionChanged();
     uint256 private constant BABY_P =
         21888242871839275222246405745257275088548364400416034343698204186575808495617;
     uint256 public constant BABY_L =
@@ -676,6 +685,7 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
     }
 
     function hasActiveGuardianObligations(address guardian) public view returns (bool) {
+        if (acl.hasPendingPreObligation(guardian)) return true;
         bytes32[] storage policyIds = _guardianPolicyIds[guardian];
         for (uint256 i = 0; i < policyIds.length; i++) {
             if (_hasActiveGuardianObligation(policyIds[i], guardian)) {
@@ -1090,6 +1100,34 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
         );
     }
 
+    /// @notice Bind preparation to a version without changing the existing proof ABI.
+    /// Only the exact existing possession entry point can be dispatched; delegatecall
+    /// preserves the original Guardian and all of that entry point's authorization.
+    function submitVersionedSharePossessionProofForBlock(uint32 version,bytes calldata submission)
+        external returns (bool)
+    {
+        uint256 selector;
+        bytes32 policyId;
+        assembly ("memory-safe") {
+            selector := shr(224,calldataload(submission.offset))
+            policyId := calldataload(add(submission.offset,4))
+        }
+        if (submission.length != 484 || selector != uint32(IVersionedPossessionSubmission.submitSharePossessionProofForBlock.selector)) revert ShareVersionChanged();
+        (,,,,,,uint32 currentVersion,,) = coordinatorV2.getV2Key(policyId);
+        if (version != currentVersion) revert ShareVersionChanged();
+        // A fixed-selector self-call retains msg.sender; no target or function
+        // is caller-selectable. Temporary memory ends in return/revert here.
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            calldatacopy(ptr,submission.offset,484)
+            let ok := delegatecall(gas(),address(),ptr,484,0,0)
+            let size := returndatasize()
+            returndatacopy(ptr,0,size)
+            if iszero(ok) { revert(ptr,size) }
+            return(ptr,size)
+        }
+    }
+
     function checkMissedProof(
         bytes32 policyId,
         uint32 keyEpoch,
@@ -1233,9 +1271,7 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
         require(BabyJubjub.isOnCurve(challengePointX, challengePointY), "ShareProof: challenge point off curve");
         require(BabyJubjub.isOnCurve(responsePointX, responsePointY), "ShareProof: response point off curve");
 
-        if (!_publicShares[policyId][keyEpoch][msg.sender].exists) {
-            _registerPolicyGuardian(policyId, keyEpoch, shareIndex);
-        }
+        _registerPolicyGuardian(policyId, keyEpoch, shareIndex);
 
         PublicShare storage publicShare = _publicShares[policyId][keyEpoch][msg.sender];
         uint256 contextHash = _computeSharePossessionContextHash(
@@ -1262,7 +1298,13 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
             uint256(1)
         ];
         valid = ISharePossessionVerifier(sharePossessionVerifier).verifyTx(proof, input);
-        _proofRecordMeta[policyId][keyEpoch][msg.sender][proofEpoch] = _packProofMeta(valid);
+        uint256 meta = _packProofMeta(valid);
+        _proofRecordMeta[_versionedPolicy(policyId, publicShare.shareVersion)][keyEpoch][msg.sender][proofEpoch] = meta;
+        // The legacy getter remains immutable historical evidence of the first attempt.
+        if (!_metaSubmitted(_proofRecordMeta[policyId][keyEpoch][msg.sender][proofEpoch])) {
+            _proofRecordMeta[policyId][keyEpoch][msg.sender][proofEpoch] = meta;
+        }
+        bool rewarded = _hasValidProofForEpoch(msg.sender, proofEpoch);
         if (valid) {
             _epochOutcome[msg.sender][proofEpoch] |= _EPOCH_VALID_PROOF;
             // Failed attempts retain their record, but never refresh successful custody.
@@ -1271,7 +1313,7 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
 
         emit ShareProofSubmitted(policyId, keyEpoch, msg.sender, proofEpoch, valid);
 
-        if (valid) {
+        if (valid && !rewarded) {
             if (reputationManager != address(0)) {
                 try IReputationManager_ShareProof(reputationManager).recordShareProofSuccess(msg.sender) {} catch {}
             }
@@ -1298,7 +1340,9 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
     ) internal view returns (uint256) {
         // Bound to this contract and chain (Phase 2): a proof made for one GuardianShareProof
         // version is never accepted, or paid, by another.
+        (,,,,,,uint32 version,,) = coordinatorV2.getV2Key(policyId);
         return uint256(keccak256(abi.encode(
+            version,
             address(this),
             block.chainid,
             challengeBlockHash,
@@ -1322,16 +1366,11 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
     ) internal returns (address guardian, uint32 shareVersion, uint256 publicShareX, uint256 publicShareY) {
         guardian = _guardianAt(policyId, shareIndex);
 
-        (bool keyExists, bool finalized, , , , uint32 activeEpoch, uint32 activeShareVersion, , ) =
-            coordinatorV2.getV2Key(policyId);
-        require(keyExists && finalized, "ShareProof: no finalized V2 key");
+        (bool eligible,uint32 activeEpoch,uint32 activeShareVersion,uint8 storedShareIndex,uint256 x,uint256 y) =
+            acl.possessionShareContext(address(coordinatorV2), policyId, guardian);
         require(activeEpoch == keyEpoch, "ShareProof: inactive epoch");
         shareVersion = activeShareVersion;
-
-        (bool pkExists, address pkGuardian, uint8 storedShareIndex, uint256 x, uint256 y) =
-            coordinatorV2.getV2SharePublicKeyFull(policyId, keyEpoch, shareVersion, shareIndex);
-        require(pkExists, "ShareProof: missing public share");
-        require(pkGuardian == guardian && storedShareIndex == shareIndex, "ShareProof: public share mismatch");
+        require(eligible && storedShareIndex == shareIndex, "ShareProof: public share mismatch");
         require(BabyJubjub.isOnCurve(x, y), "ShareProof: public share off curve");
 
         _publicShares[policyId][keyEpoch][guardian] = PublicShare({
@@ -1595,45 +1634,25 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
             return (false, 0, 0, false, false);
         }
 
-        (bool policyExists, bool active, , , address[] memory guardians) = acl.getFilePolicy(policyId);
-        if (!policyExists || !active) {
-            return (false, 0, 0, false, false);
-        }
-        for (uint8 i = 0; i < guardians.length; i++) {
-            if (guardians[i] == guardian) {
-                shareIndex = i + 1;
-                break;
-            }
-        }
-        if (shareIndex == 0) {
-            return (false, 0, 0, false, false);
-        }
-
-        (bool keyExists, bool finalized, , , , uint32 activeKeyEpoch, uint32 shareVersion, , ) =
-            coordinatorV2.getV2Key(policyId);
-        if (!keyExists || !finalized) {
-            return (false, 0, 0, false, false);
-        }
-        keyEpoch = activeKeyEpoch;
-        uint256 meta = _proofRecordMeta[policyId][keyEpoch][guardian][proofEpoch];
+        uint32 version;
+        (eligible,keyEpoch,version,shareIndex,,) =
+            acl.possessionShareContext(address(coordinatorV2), policyId, guardian);
+        if (!eligible) return (false,keyEpoch,shareIndex,false,false);
+        uint256 meta = _proofRecordMeta[_versionedPolicy(policyId,version)][keyEpoch][guardian][proofEpoch];
         submitted = _metaSubmitted(meta);
         valid = _metaValid(meta);
-        if (valid) {
-            return (false, keyEpoch, shareIndex, submitted, valid);
-        }
-        if (_publicShares[policyId][keyEpoch][guardian].exists) {
-            return (true, keyEpoch, shareIndex, submitted, valid);
-        }
+        return (!valid,keyEpoch,shareIndex,submitted,valid);
+    }
 
-        (bool pkExists, address pkGuardian, uint8 storedShareIndex, , ) =
-            coordinatorV2.getV2SharePublicKeyFull(policyId, keyEpoch, shareVersion, shareIndex);
-        return (
-            pkExists && pkGuardian == guardian && storedShareIndex == shareIndex,
-            keyEpoch,
-            shareIndex,
-            submitted,
-            valid
-        );
+    function _versionedPolicy(bytes32 policyId, uint32 version) private pure returns (bytes32) {
+        return keccak256(abi.encode(policyId,version));
+    }
+
+    function getVersionedShareProofRecord(bytes32 policyId, uint32 keyEpoch, uint32 version, address guardian, uint256 proofEpoch)
+        external view returns (bool submitted, bool valid, uint256 submittedAt)
+    {
+        uint256 meta = _proofRecordMeta[_versionedPolicy(policyId,version)][keyEpoch][guardian][proofEpoch];
+        return (_metaSubmitted(meta),_metaValid(meta),_metaSubmittedAt(meta));
     }
 
     function _packProofMeta(bool valid) internal view returns (uint256) {

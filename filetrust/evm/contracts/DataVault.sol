@@ -27,6 +27,8 @@ pragma solidity ^0.8.37;
 
 import {FileTrustDeprecatable} from "./governance/FileTrustDeprecatable.sol";
 
+import "./PreContextTypes.sol";
+
 interface IAccessControlFT_DataVault {
     enum DkgMode {
         LEGACY,
@@ -41,6 +43,8 @@ interface IAccessControlFT_DataVault {
     function getFilePolicyMode(bytes32 fileId) external view returns (DkgMode);
     function telgV2() external view returns (address);
 }
+
+interface IPreCapture_DataVault { function captureFundedContext(uint256 requestId) external; }
 
 interface IPreDeadline_DataVault {
     function preDeadline() external view returns (uint64);
@@ -57,6 +61,7 @@ interface IRewardManager_DataVault {
 }
 
 contract DataVault is FileTrustDeprecatable {
+    error StalePrePreparation();
     uint16 public constant META_PIECE_INDEX = type(uint16).max;
 
     struct EncCid {
@@ -152,6 +157,17 @@ contract DataVault is FileTrustDeprecatable {
         uint64 deadline;   // preparation cleanup deadline, replaced once at admission
     }
     mapping(uint256 => PreRequestTiming) private _preRequestTiming;
+    struct CidCutoff {
+        uint256 length;
+        uint256 revision;
+        address protocol;
+        bool batchMode;
+        bytes32 preparation;
+    }
+    mapping(uint256 => CidCutoff) private _requestCutoffs;
+    mapping(uint256 => uint256) private _batchCidRevision;
+    mapping(uint256 => uint256) private _cidInvalidatedAt;
+
 
     event PreRequestAdmitted(uint256 indexed requestId, uint64 admittedAt, uint64 deadline);
 
@@ -556,6 +572,7 @@ contract DataVault is FileTrustDeprecatable {
 
         newIndex = _addEncCidToBatch(batchId, pieceIndex, C1x, C1y, C2, ctSym, true);
 
+        _cidInvalidatedAt[oldIndex] = ++_batchCidRevision[batchId];
         oldCid.valid = false;
         oldCid.replacedBy = newIndex + 1;
         currentCidIndexPlusOneByPiece[batchId][pieceIndex] = newIndex + 1;
@@ -573,6 +590,7 @@ contract DataVault is FileTrustDeprecatable {
         require(oldCid.batchId == batchId, "DV: wrong batch");
         require(oldCid.valid, "DV: already inactive");
 
+        _cidInvalidatedAt[oldIndex] = ++_batchCidRevision[batchId];
         oldCid.valid = false;
 
         uint16 pieceIndex = oldCid.pieceIndex;
@@ -708,14 +726,21 @@ contract DataVault is FileTrustDeprecatable {
         return _validCidIndicesForBatch(batchId);
     }
 
-    function _requestCidIndices(AccessRequest storage r) internal view returns (uint256[] memory cidIndices) {
+    function _requestCidIndices(uint256 requestId, AccessRequest storage r) internal view returns (uint256[] memory cidIndices) {
         if (r.indices.length > 0) {
             return r.indices;
         }
-        if (!r.exists || r.batchId == 0) {
-            return new uint256[](0);
+        CidCutoff storage cutoff = _requestCutoffs[requestId];
+        if (cutoff.length == 0) return _validCidIndicesForBatch(r.batchId);
+        uint256[] storage history = batches[r.batchId].cidIndices;
+        uint256 count;
+        cidIndices = new uint256[](cutoff.length);
+        for (uint256 i; i < cutoff.length; ++i) {
+            uint256 index = history[i];
+            uint256 invalidated = _cidInvalidatedAt[index];
+            if (invalidated == 0 || invalidated > cutoff.revision) cidIndices[count++] = index;
         }
-        return _validCidIndicesForBatch(r.batchId);
+        assembly ("memory-safe") { mstore(cidIndices, count) }
     }
 
     function _validRecordsCount(uint256 batchId) internal view returns (uint256 count) {
@@ -864,7 +889,7 @@ contract DataVault is FileTrustDeprecatable {
             r.keyEpoch,
             r.pkReqX,
             r.pkReqY,
-            _requestCidIndices(r)
+            _requestCidIndices(requestId, r)
         );
     }
 
@@ -882,7 +907,12 @@ contract DataVault is FileTrustDeprecatable {
         AccessRequest storage r = accessRequests[requestId];
         PreRequestTiming storage timing = _preRequestTiming[requestId];
         return r.exists && (timing.admittedAt == 0 || block.timestamp <= timing.deadline) &&
-            acl.isRequesterForFile(r.fileId, r.requester) && acl.hasRequestedReenc(r.requester);
+            acl.isRequesterForFile(r.fileId, r.requester) && (timing.admittedAt != 0 || acl.hasRequestedReenc(r.requester));
+    }
+
+    function getAccessRequestC1(uint256 requestId) external view returns (bool exists,uint256 x,uint256 y) {
+        Batch storage b = batches[accessRequests[requestId].batchId];
+        return (_requestCutoffs[requestId].batchMode,b.v2BatchC1x,b.v2BatchC1y);
     }
 
     function getAccessRequestTiming(uint256 requestId) external view returns (
@@ -898,8 +928,14 @@ contract DataVault is FileTrustDeprecatable {
         require(msg.sender == rewardManager && accessRequests[requestId].exists, "DV: not funding manager");
         PreRequestTiming storage timing = _preRequestTiming[requestId];
         require(timing.admittedAt == 0, "DV: already admitted");
+        AccessRequest storage r = accessRequests[requestId];
+        CidCutoff storage cutoff = _requestCutoffs[requestId];
+        if (!(cutoff.length == batches[r.batchId].cidIndices.length &&
+            cutoff.revision == _batchCidRevision[r.batchId] && cutoff.batchMode == batches[r.batchId].v2BatchC1Exists &&
+            cutoff.preparation == IPreContextACL(address(acl)).preparationDigest(cutoff.protocol,r.fileId))) revert StalePrePreparation();
         timing.admittedAt = uint64(block.timestamp);
         timing.deadline = _newPreDeadline();
+        IPreCapture_DataVault(cutoff.protocol).captureFundedContext(requestId);
         emit PreRequestAdmitted(requestId, timing.admittedAt, timing.deadline);
     }
 
@@ -945,7 +981,7 @@ contract DataVault is FileTrustDeprecatable {
             r.shareVersion,
             r.pkReqX,
             r.pkReqY,
-            _requestCidIndices(r)
+            _requestCidIndices(requestId, r)
         );
     }
 
@@ -1173,6 +1209,11 @@ contract DataVault is FileTrustDeprecatable {
         r.shareVersion = _activeShareVersion(b.fileId, b.keyEpoch);
         r.pkReqX = pkReqX;
         r.pkReqY = pkReqY;
+        if (isV2) {
+            address protocol = acl.telgV2();
+            _requestCutoffs[requestId] = CidCutoff(b.cidIndices.length,_batchCidRevision[batchId],protocol,
+                b.v2BatchC1Exists,IPreContextACL(address(acl)).preparationDigest(protocol,b.fileId));
+        }
 
         emit DataAccessRequestedV2(
             b.fileId,
@@ -1208,7 +1249,7 @@ contract DataVault is FileTrustDeprecatable {
         require(req.exists, "DV: unknown requestId");
         require(req.requester == requester, "DV: requester mismatch");
 
-        uint256[] memory expectedIndices = _requestCidIndices(req);
+        uint256[] memory expectedIndices = _requestCidIndices(requestId, req);
         uint256 len = cidIndices.length;
 
         require(len > 0, "DV: empty reenc");
