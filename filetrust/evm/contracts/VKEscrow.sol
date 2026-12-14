@@ -929,7 +929,7 @@ contract VKEscrow is FileTrustDeprecatable {
 
         require(rec.totalAmount > 0,               "VKEscrow: no escrow for commitment");
         require(rec.serviceEnd > rec.serviceStart,  "VKEscrow: invalid service period");
-        require(rec.finalized, "VKEscrow: escrow not finalized");
+        require(_settlementAvailable(rec), "VKEscrow: escrow not finalized");
 
         // Silent revert before serviceEnd — no trace, no event.
         require(block.timestamp >= rec.serviceEnd, "VKEscrow: service period not ended");
@@ -940,6 +940,10 @@ contract VKEscrow is FileTrustDeprecatable {
             keccak256(abi.encodePacked(paymentCommitment, registrationCommitment, linkNonce)) == rec.linkCommitment,
             "VKEscrow: linkCommitment mismatch"
         );
+
+        if (!rec.finalized) {
+            _requireTimelyRegistration(rec, address(fileRegistration), registrationCommitment);
+        }
 
         // Verify VK actually registered the file on-chain.
         if (address(fileRegistration) != address(0)) {
@@ -1038,7 +1042,7 @@ contract VKEscrow is FileTrustDeprecatable {
         require(rec.totalAmount > 0,               "VKEscrow: no escrow for commitment");
         require(rec.claimedAmount == 0,            "VKEscrow: already claimed or refunded");
         require(rec.serviceEnd > rec.serviceStart,  "VKEscrow: invalid service period");
-        require(rec.finalized, "VKEscrow: escrow not finalized");
+        require(_settlementAvailable(rec), "VKEscrow: escrow not finalized");
 
         // Verify linkCommitment — identical privacy model to claimEscrow().
         bytes32 registrationCommitment = keccak256(abi.encodePacked(regNullifier, regSecret));
@@ -1056,6 +1060,10 @@ contract VKEscrow is FileTrustDeprecatable {
         // check would incorrectly reject a legitimately deleted registration.
         (address registeredVK, , , ) = fileRegistrationForDeletion.getFileRecordForDeletion(commitmentHash);
         require(registeredVK == msg.sender, "VKEscrow: caller is not registered VK");
+
+        if (!rec.finalized) {
+            _requireTimelyRegistration(rec, address(fileRegistrationForDeletion), registrationCommitment);
+        }
 
         // Gate: deletion must be confirmed on-chain by DO.
         require(
@@ -1161,6 +1169,24 @@ contract VKEscrow is FileTrustDeprecatable {
         return _earnedByDeletion(paymentCommitment, rec, atTime);
     }
 
+    /// @dev A missed funding window caps consideration at the actual bond.
+    ///      This timing predicate is not registration or proof evidence.
+    function _settlementAvailable(EscrowRecord storage rec) private view returns (bool) {
+        return rec.finalized || (rec.finalizeBy != 0 && block.timestamp > rec.finalizeBy);
+    }
+
+    function _requireTimelyRegistration(
+        EscrowRecord storage rec, address registry, bytes32 registrationCommitment
+    ) private view {
+        IRegistrationEvidence_VKE fr = IRegistrationEvidence_VKE(registry);
+        bytes32 ch = fr.registrationCommitmentToCommitmentHash(registrationCommitment);
+        (,,,,,, uint64 registeredAt,,) = fr.fileRecords(ch);
+        require(ch != bytes32(0) && registeredAt != 0 &&
+                registeredAt <= rec.registrationDeadline &&
+                !fr.expiredRegistrationCommitments(registrationCommitment) &&
+                !fr.expiredCommitmentHashes(ch), "VKEscrow: no timely registration");
+    }
+
     // ─── DO: timeout reclaim ─────────────────────────────────────────────────
 
     /// @notice DO reclaims a deposit after serviceEnd + reclaimGraceSeconds when VK
@@ -1174,7 +1200,7 @@ contract VKEscrow is FileTrustDeprecatable {
         require(rec.totalAmount   > 0,          "VKEscrow: no escrow for commitment");
         require(msg.sender == rec.depositor,     "VKEscrow: not depositor");
         require(rec.claimedAmount == 0,          "VKEscrow: already claimed or refunded");
-        require(rec.finalized,                   "VKEscrow: use reclaimUnfinalizedEscrow");
+        require(_settlementAvailable(rec),      "VKEscrow: use reclaimUnfinalizedEscrow");
         require(
             block.timestamp >= rec.serviceEnd + reclaimGraceSeconds,
             "VKEscrow: grace period not elapsed"
@@ -1199,6 +1225,13 @@ contract VKEscrow is FileTrustDeprecatable {
         require(block.timestamp > rec.finalizeBy, "VKEscrow: finalize window not elapsed");
         require(registrationTimeoutResolver == address(0),
                 "VKEscrow: use registration-timeout resolution");
+
+        // A configured registration may already protect a timely VK. The legacy
+        // unbound route must not bypass the same original service/grace cutoff.
+        if (address(fileRegistration) != address(0) || address(fileRegistrationForDeletion) != address(0)) {
+            require(block.timestamp >= rec.serviceEnd + reclaimGraceSeconds,
+                    "VKEscrow: grace period not elapsed");
+        }
 
         rec.claimedAmount = rec.totalAmount;
         uint256 amount = rec.totalAmount + _refundPendingExtension(rec);
@@ -1252,6 +1285,11 @@ contract VKEscrow is FileTrustDeprecatable {
 
     // ─── Views ────────────────────────────────────────────────────────────────
 
+    /// @notice Capability marker for generation-aware application recovery.
+    function supportsBondDefaultSettlement() external pure returns (bool) {
+        return true;
+    }
+
     /// @notice Returns how much VK can claim right now using (nullifier, secret).
     ///         Returns 0 before serviceEnd or if linkCommitment check would fail.
     function claimableAmount(bytes32 nullifier, bytes32 secret)
@@ -1260,7 +1298,7 @@ contract VKEscrow is FileTrustDeprecatable {
         bytes32 pc = keccak256(abi.encodePacked(nullifier, secret));
         EscrowRecord storage rec = escrows[pc];
         if (rec.totalAmount == 0) return 0;
-        if (!rec.finalized) return 0;
+        if (!_settlementAvailable(rec)) return 0;
         if (block.timestamp < rec.serviceEnd) return 0;
         return rec.totalAmount - rec.claimedAmount;
     }
@@ -1287,7 +1325,7 @@ contract VKEscrow is FileTrustDeprecatable {
         linkCommitment = rec.linkCommitment;
         claimedAmount  = rec.claimedAmount;
         depositor      = rec.depositor;
-        if (rec.totalAmount > 0 && block.timestamp >= rec.serviceEnd) {
+        if (rec.totalAmount > 0 && _settlementAvailable(rec) && block.timestamp >= rec.serviceEnd) {
             claimableNow = rec.totalAmount - rec.claimedAmount;
         }
     }
@@ -1318,7 +1356,7 @@ contract VKEscrow is FileTrustDeprecatable {
         depositor      = rec.depositor;
         finalized      = rec.finalized;
         finalizeBy     = rec.finalizeBy;
-        if (rec.totalAmount > 0 && rec.finalized && block.timestamp >= rec.serviceEnd) {
+        if (rec.totalAmount > 0 && _settlementAvailable(rec) && block.timestamp >= rec.serviceEnd) {
             claimableNow = rec.totalAmount - rec.claimedAmount;
         }
     }
