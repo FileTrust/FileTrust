@@ -26,6 +26,8 @@
 pragma solidity ^0.8.37;
 
 import "./PayoutLib.sol";
+import "./BabyJubjub.sol";
+import "./PreContextTypes.sol";
 
 error TElGv2_Error();
 
@@ -68,6 +70,7 @@ interface IDataVault_TElGv2 {
     function getAccessRequestTiming(uint256 requestId) external view returns (uint64, uint64, uint64);
     function getEncCid(uint256 index) external view returns (uint256, uint256, bytes memory, bytes memory);
     function getV2BatchC1(uint256 batchId) external view returns (bool exists, uint256 C1x, uint256 C1y);
+    function getAccessRequestC1(uint256 requestId) external view returns (bool,uint256,uint256);
 }
 
 interface IZkDkgCoordinatorV2_TElGv2 {
@@ -241,6 +244,7 @@ contract TElGv2 {
         uint256 batchId;
         uint256 pkReqX;
         uint256 pkReqY;
+        PreContextTypes.Execution execution;
     }
 
     IAccessControlFT_TElGv2 public immutable acl;
@@ -407,17 +411,17 @@ contract TElGv2 {
         emit PreDeadlineSet(duration);
     }
 
+    function captureFundedContext(uint256 requestId) external {
+        require(msg.sender == address(dataVault), "TElGv2: not vault");
+        IPreContextACL(address(acl)).capturePreContext(requestId);
+    }
+
     function submitV2AccessPartial(
         uint256 requestId,
         uint8 shareIndex,
         V2PartialBatch calldata batch
-    ) external {
+    ) external returns (bool accepted) {
         uint256 startGas = gasleft();
-        if (
-            address(coordinator) == address(0) ||
-            address(disputeManager) == address(0) ||
-            v2PrePartialVerifier == address(0)
-        ) revert TElGv2_Error();
         if (
             shareIndex == 0 ||
             batch.cidIndices.length == 0 ||
@@ -432,33 +436,33 @@ contract TElGv2 {
 
         require(!_preExpired[requestId], "TElGv2: request expired");
         SubmitContext memory ctx = _loadSubmitContext(requestId, shareIndex);
-        require(acl.getFilePolicyMode(ctx.fileId) == IAccessControlFT_TElGv2.DkgMode.ZKDKG_V2, "TElGv2: wrong mode");
-        require(acl.isGuardianForFile(ctx.fileId, msg.sender), "TElGv2: not guardian");
-        _requireActiveStakedGuardian(msg.sender);
+        _requireActiveStakedGuardian(msg.sender,ctx.execution.registry);
         require(acl.isRequesterForFile(ctx.fileId, ctx.requester), "TElGv2: requester not allowed");
-        require(acl.hasRequestedReenc(ctx.requester), "TElGv2: no request");
         require(!_partials[requestId][msg.sender].exists, "TElGv2: duplicate guardian");
         require(!_shareIndexUsed[requestId][shareIndex], "TElGv2: duplicate share index");
         require(batch.cidIndices.length == ctx.requestIndices.length, "TElGv2: incomplete partial");
         require(shareIndex <= ctx.participantCount, "TElGv2: bad share index");
         require(ctx.shareGuardian == msg.sender && ctx.storedShareIndex == shareIndex,
             "TElGv2: share owner mismatch");
-        (bool batchC1Exists, , ) = dataVault.getV2BatchC1(ctx.batchId);
+        (bool batchC1Exists, , ) = dataVault.getAccessRequestC1(requestId);
         require(!batchC1Exists, "TElGv2: use batch partial");
         require(
-            !disputeManager.isDealerExcluded(ctx.fileId, ctx.keyEpoch, ctx.shareVersion, false, shareIndex),
+            !IZkDkgDisputeManager_TElGv2(ctx.execution.dispute).isDealerExcluded(ctx.fileId, ctx.keyEpoch, ctx.shareVersion, false, shareIndex),
             "TElGv2: excluded guardian"
         );
         require(_partialGuardians[requestId].length < ctx.threshold, "TElGv2: threshold reached");
-        if (rewardManager != address(0)) {
-            require(IRewardManager_TElGv2(rewardManager).hasV2AccessEscrow(requestId), "TElGv2: missing access escrow");
+        if (ctx.execution.rewards != address(0)) {
+            require(IRewardManager_TElGv2(ctx.execution.rewards).hasV2AccessEscrow(requestId), "TElGv2: missing access escrow");
         }
 
+        // Validate the entire shape/context before any false-verdict evidence.
+        for (uint256 i = 0; i < batch.cidIndices.length; i++) {
+            require(batch.cidIndices[i] == ctx.requestIndices[i], "TElGv2: wrong cid index");
+            _requirePartialPoints(batch.E1x[i], batch.E1y[i], batch.E2x[i], batch.E2y[i]);
+        }
         if (!_verifyAllPartials(ctx, requestId, shareIndex, batch)) {
-            _badPartialSubmitter[requestId][msg.sender] = true;
-            preBadPartialCount[msg.sender]++;
-            emit PreBadPartialDetected(requestId, ctx.fileId, msg.sender, shareIndex);
-            revert("TElGv2: invalid partial proof");
+            _recordBadPartial(requestId, ctx.fileId, shareIndex);
+            return false;
         }
 
         V2AccessPartial storage p = _partials[requestId][msg.sender];
@@ -477,21 +481,23 @@ contract TElGv2 {
         _partialGuardians[requestId].push(msg.sender);
         _shareIndexUsed[requestId][shareIndex] = true;
 
-        if (reputationManager != address(0)) {
-            try IReputationManager_TElGv2(reputationManager).recordPreSuccess(msg.sender, 0) {
+        if (ctx.execution.reputation != address(0)) {
+            try IReputationManager_TElGv2(ctx.execution.reputation).recordPreSuccess(msg.sender, 0) {
             } catch {
             }
         }
-        if (rewardManager != address(0)) {
-            IRewardManager_TElGv2 rm = IRewardManager_TElGv2(rewardManager);
+        if (ctx.execution.rewards != address(0)) {
+            IRewardManager_TElGv2 rm = IRewardManager_TElGv2(ctx.execution.rewards);
             rm.creditMeasuredAccessReward(requestId, msg.sender, rm.ACTION_V2_PRE_BATCH_PARTIAL(), startGas - gasleft());
             if (_partialGuardians[requestId].length >= ctx.threshold) {
                 rm.markAccessEscrowComplete(requestId);
+                IPreContextACL(address(acl)).releasePreContext(address(dataVault),requestId);
             }
         }
-        _rewardGuardianWork(1);
+        _rewardGuardianWork(ctx.execution.workReward,1);
 
         emit V2AccessPartialSubmitted(ctx.fileId, requestId, msg.sender, shareIndex, batch.cidIndices.length, p.partialsHash);
+        return true;
     }
 
     function submitV2BatchAccessPartial(
@@ -502,39 +508,32 @@ contract TElGv2 {
         uint256 e2x,
         uint256 e2y,
         V2PrePartialProof calldata proof
-    ) external {
+    ) external returns (bool accepted) {
         uint256 startGas = gasleft();
-        if (
-            address(coordinator) == address(0) ||
-            address(disputeManager) == address(0) ||
-            v2PrePartialVerifier == address(0)
-        ) revert TElGv2_Error();
         if (shareIndex == 0) revert TElGv2_Error();
 
         require(!_preExpired[requestId], "TElGv2: request expired");
         SubmitContext memory ctx = _loadSubmitContext(requestId, shareIndex);
-        require(acl.getFilePolicyMode(ctx.fileId) == IAccessControlFT_TElGv2.DkgMode.ZKDKG_V2, "TElGv2: wrong mode");
-        require(acl.isGuardianForFile(ctx.fileId, msg.sender), "TElGv2: not guardian");
-        _requireActiveStakedGuardian(msg.sender);
+        _requireActiveStakedGuardian(msg.sender,ctx.execution.registry);
         require(acl.isRequesterForFile(ctx.fileId, ctx.requester), "TElGv2: requester not allowed");
-        require(acl.hasRequestedReenc(ctx.requester), "TElGv2: no request");
         require(!_partials[requestId][msg.sender].exists, "TElGv2: duplicate guardian");
         require(!_shareIndexUsed[requestId][shareIndex], "TElGv2: duplicate share index");
         require(shareIndex <= ctx.participantCount, "TElGv2: bad share index");
         require(ctx.shareGuardian == msg.sender && ctx.storedShareIndex == shareIndex,
             "TElGv2: share owner mismatch");
         require(
-            !disputeManager.isDealerExcluded(ctx.fileId, ctx.keyEpoch, ctx.shareVersion, false, shareIndex),
+            !IZkDkgDisputeManager_TElGv2(ctx.execution.dispute).isDealerExcluded(ctx.fileId, ctx.keyEpoch, ctx.shareVersion, false, shareIndex),
             "TElGv2: excluded guardian"
         );
         require(_partialGuardians[requestId].length < ctx.threshold, "TElGv2: threshold reached");
-        if (rewardManager != address(0)) {
-            require(IRewardManager_TElGv2(rewardManager).hasV2AccessEscrow(requestId), "TElGv2: missing access escrow");
+        if (ctx.execution.rewards != address(0)) {
+            require(IRewardManager_TElGv2(ctx.execution.rewards).hasV2AccessEscrow(requestId), "TElGv2: missing access escrow");
         }
 
-        (bool batchC1Exists, uint256 batchC1x, uint256 batchC1y) = dataVault.getV2BatchC1(ctx.batchId);
+        (bool batchC1Exists, uint256 batchC1x, uint256 batchC1y) = dataVault.getAccessRequestC1(requestId);
         require(batchC1Exists, "TElGv2: missing batch C1");
 
+        _requirePartialPoints(e1x, e1y, e2x, e2y);
         if (!_verifyBatchDleq(
             ctx,
             requestId,
@@ -544,10 +543,8 @@ contract TElGv2 {
             e1x, e1y, e2x, e2y,
             proof
         )) {
-            _badPartialSubmitter[requestId][msg.sender] = true;
-            preBadPartialCount[msg.sender]++;
-            emit PreBadPartialDetected(requestId, ctx.fileId, msg.sender, shareIndex);
-            revert("TElGv2: invalid batch partial proof");
+            _recordBadPartial(requestId, ctx.fileId, shareIndex);
+            return false;
         }
 
         bytes32 partialHash = keccak256(abi.encode(requestId, ctx.batchId, shareIndex, batchC1x, batchC1y, e1x, e1y, e2x, e2y));
@@ -569,22 +566,36 @@ contract TElGv2 {
         _partialGuardians[requestId].push(msg.sender);
         _shareIndexUsed[requestId][shareIndex] = true;
 
-        if (reputationManager != address(0)) {
-            try IReputationManager_TElGv2(reputationManager).recordPreSuccess(msg.sender, 0) {
+        if (ctx.execution.reputation != address(0)) {
+            try IReputationManager_TElGv2(ctx.execution.reputation).recordPreSuccess(msg.sender, 0) {
             } catch {
             }
         }
-        if (rewardManager != address(0)) {
-            IRewardManager_TElGv2 rm = IRewardManager_TElGv2(rewardManager);
+        if (ctx.execution.rewards != address(0)) {
+            IRewardManager_TElGv2 rm = IRewardManager_TElGv2(ctx.execution.rewards);
             rm.creditMeasuredAccessReward(requestId, msg.sender, rm.ACTION_V2_PRE_BATCH_PARTIAL(), startGas - gasleft());
             if (_partialGuardians[requestId].length >= ctx.threshold) {
                 rm.markAccessEscrowComplete(requestId);
+                IPreContextACL(address(acl)).releasePreContext(address(dataVault),requestId);
             }
         }
-        _rewardGuardianWork(1);
+        _rewardGuardianWork(ctx.execution.workReward,1);
 
         emit V2BatchAccessPartialSubmitted(ctx.fileId, requestId, ctx.batchId, msg.sender, shareIndex, e1x, e1y, e2x, e2y, partialHash);
         emit V2AccessPartialSubmitted(ctx.fileId, requestId, msg.sender, shareIndex, ctx.requestIndices.length, partialHash);
+        return true;
+    }
+
+    function _recordBadPartial(uint256 requestId, bytes32 fileId, uint8 index) private {
+        if (!_badPartialSubmitter[requestId][msg.sender]) {
+            _badPartialSubmitter[requestId][msg.sender] = true;
+            preBadPartialCount[msg.sender]++;
+        }
+        emit PreBadPartialDetected(requestId, fileId, msg.sender, index);
+    }
+
+    function _requirePartialPoints(uint256 x1, uint256 y1, uint256 x2, uint256 y2) private pure {
+        if (!BabyJubjub.isOnCurve(x1, y1) || !BabyJubjub.isOnCurve(x2, y2)) revert TElGv2_Error();
     }
 
     function getV2Partial(uint256 requestId, address guardian)
@@ -663,26 +674,18 @@ contract TElGv2 {
 
         _requirePreWindow(requestId);
 
-        bool keyExists;
-        bool finalized;
-        uint32 keyEpochV2;
-        (
-            keyExists,
-            finalized,
-            ,
-            ctx.threshold,
-            ctx.participantCount,
-            keyEpochV2,
-            ctx.shareVersion,
-            ,
-        ) = coordinator.getV2Key(ctx.fileId);
-        require(keyExists && finalized, "TElGv2: V2 key not finalized");
-        require(ctx.keyEpoch == keyEpochV2, "TElGv2: wrong epoch");
-
-        bool sharePkExists;
-        (sharePkExists, ctx.shareGuardian, ctx.storedShareIndex, ctx.shareX, ctx.shareY) =
-            coordinator.getV2SharePublicKeyFull(ctx.fileId, ctx.keyEpoch, ctx.shareVersion, shareIndex);
-        require(sharePkExists, "TElGv2: missing share public key");
+        ctx.execution = IPreContextACL(address(acl)).getPreContext(address(dataVault),requestId);
+        require(ctx.execution.exists && ctx.execution.protocol == address(this), "TElGv2: request not admitted here");
+        ctx.threshold = ctx.execution.threshold;
+        ctx.participantCount = uint8(ctx.execution.shares.length);
+        ctx.shareVersion = ctx.execution.version;
+        require(ctx.keyEpoch == ctx.execution.epoch, "TElGv2: wrong epoch");
+        require(shareIndex > 0 && shareIndex <= ctx.participantCount, "TElGv2: bad share index");
+        PreContextTypes.Share memory share = ctx.execution.shares[shareIndex - 1];
+        ctx.shareGuardian = share.guardian;
+        ctx.storedShareIndex = shareIndex;
+        ctx.shareX = share.x;
+        ctx.shareY = share.y;
     }
 
     function _verifyAllPartials(
@@ -730,10 +733,10 @@ contract TElGv2 {
         d.pkReqX = ctx.pkReqX;
         d.pkReqY = ctx.pkReqY;
 
-        return _verifyDleq(d, batch.proofs[i]);
+        return _verifyDleq(d, batch.proofs[i],ctx.execution.verifier);
     }
 
-    function _verifyDleq(DleqValues memory d, V2PrePartialProof calldata proof)
+    function _verifyDleq(DleqValues memory d, V2PrePartialProof calldata proof,address verifier)
         internal
         view
         returns (bool)
@@ -744,7 +747,7 @@ contract TElGv2 {
             d.pkReqX, d.pkReqY,
             _dleqChallenge(d), uint256(1)
         ];
-        return IV2PrePartialVerifier(v2PrePartialVerifier).verifyTx(proof, input);
+        return IV2PrePartialVerifier(verifier).verifyTx(proof, input);
     }
 
     function _verifyBatchDleq(
@@ -781,7 +784,7 @@ contract TElGv2 {
             ctx.pkReqX, ctx.pkReqY,
             contextHash, uint256(1)
         ];
-        return IV2PrePartialVerifier(v2PrePartialVerifier).verifyTx(proof, input);
+        return IV2PrePartialVerifier(ctx.execution.verifier).verifyTx(proof, input);
     }
 
     function _computeDleqChallenge(
@@ -889,57 +892,60 @@ contract TElGv2 {
     function expirePreRequest(uint256 requestId) external preExpiryOperation {
         require(!_preExpired[requestId], "TElGv2: already expired");
 
-        (bool reqExists, bytes32 fileId, address requester, , , , , , , ) =
-            dataVault.getAccessRequest(requestId);
+        (address requester,bool reqExists,,,bytes32 fileId,,,,,) =
+            IPreVaultContext(address(dataVault)).accessRequests(requestId);
         require(reqExists, "TElGv2: unknown request");
         (, uint64 admittedAt, uint64 deadline) = dataVault.getAccessRequestTiming(requestId);
         require(block.timestamp > deadline, "TElGv2: deadline not passed");
 
-        (, , , uint8 threshold, address[] memory guardians) = acl.getFilePolicy(fileId);
-        require(_partialGuardians[requestId].length < uint256(threshold), "TElGv2: threshold met");
+        PreContextTypes.Execution memory ctx = IPreContextACL(address(acl)).getPreContext(address(dataVault),requestId);
+        require(!ctx.exists || ctx.protocol == address(this), "TElGv2: wrong protocol");
+        require(!ctx.exists || _partialGuardians[requestId].length < ctx.threshold, "TElGv2: threshold met");
+        address rm = ctx.exists ? ctx.rewards : rewardManager;
 
         _preExpired[requestId] = true;
 
         // The deposit path admits an obligation only after the authorized
         // requester has supplied the full required escrow. Use its persistent
         // deposit record, not the remaining balance after legitimate rewards.
-        bool funded = admittedAt != 0 && rewardManager != address(0) &&
-            IRewardManager_TElGv2(rewardManager).accessEscrowDeposited(requestId) > 0 &&
-            !IRewardManager_TElGv2(rewardManager).isAccessEscrowComplete(requestId) &&
-            acl.isRequesterForFile(fileId, requester) && acl.hasRequestedReenc(requester);
+        bool funded = ctx.exists && admittedAt != 0 && rm != address(0) &&
+            IRewardManager_TElGv2(rm).accessEscrowDeposited(requestId) > 0 &&
+            !IRewardManager_TElGv2(rm).isAccessEscrowComplete(requestId) &&
+            acl.isRequesterForFile(fileId, requester);
         // Clear before any compensation/refund callback can open a new request.
-        acl.clearReencRequestForFileFromTElg(fileId, requester);
-        if (rewardManager != address(0)) {
-            IRewardManager_TElGv2(rewardManager).markAccessEscrowComplete(requestId);
+        if (ctx.exists) IPreContextACL(address(acl)).clearPreContextIntent(address(dataVault),requestId);
+        else acl.clearReencRequestForFileFromTElg(fileId, requester);
+        if (rm != address(0)) {
+            IRewardManager_TElGv2(rm).markAccessEscrowComplete(requestId);
         }
 
-        uint8 n = uint8(guardians.length);
+        uint8 n = uint8(ctx.shares.length);
         address[] memory inactiveGs = new address[](n);
         uint8 absentCount = 0;
         uint8 inactiveCount = 0;
 
         for (uint8 i = 0; funded && i < n; i++) {
-            address g = guardians[i];
+            address g = ctx.shares[i].guardian;
             if (!_partials[requestId][g].exists) {
                 absentCount++;
                 PreExpiryConsequence storage consequence = preExpiryConsequence[requestId][g];
-                consequence.reputation = reputationManager;
-                consequence.staking = stakingManager;
-                if (reputationManager != address(0)) {
+                consequence.reputation = ctx.reputation;
+                consequence.staking = ctx.staking;
+                if (ctx.reputation != address(0)) {
                     consequence.reputationState = 4;
                     _requirePreEnforcementGas();
                     try this.executePreExpiryReputation{gas: PRE_ENFORCEMENT_GAS}(requestId, g) returns (uint8 state) {
                         consequence.reputationState = state;
                     } catch { consequence.reputationState = 6; }
                 }
-                if (!_isGuardianActive(g) || _badPartialSubmitter[requestId][g]) {
+                if (!_isGuardianActive(g,ctx.shareProof,ctx.maxInactivity) || _badPartialSubmitter[requestId][g]) {
                     inactiveGs[inactiveCount] = g;
                     inactiveCount++;
                 }
             }
         }
 
-        if (inactiveCount > 0 && stakingManager != address(0) && rewardManager != address(0)) {
+        if (inactiveCount > 0 && ctx.staking != address(0) && rm != address(0)) {
             uint256 perG;
             bool assessed;
             _requirePreEnforcementGas();
@@ -966,22 +972,23 @@ contract TElGv2 {
         }
 
         for (uint8 i = 0; funded && i < n; i++) {
-            address g = guardians[i];
+            address g = ctx.shares[i].guardian;
             if (!_partials[requestId][g].exists) {
                 PreExpiryConsequence storage c = preExpiryConsequence[requestId][g];
                 emit PreExpiryConsequenceRecorded(requestId, g, c.reputationState, c.compensationState);
             }
         }
 
-        if (rewardManager != address(0)) {
+        if (rm != address(0)) {
             // Not in try/catch: a refund that failed here would leave the request expired
             // and the requester's escrow behind for good, since nothing else returns it.
             // Reverting instead lets the expiry be sent again. RewardManager never refuses
             // for the requester's sake: a payment the requester's wallet refuses becomes a
             // claim.
-            IRewardManager_TElGv2(rewardManager).refundAccessEscrowForExpiry(requestId, requester);
+            IRewardManager_TElGv2(rm).refundAccessEscrowForExpiry(requestId, requester);
         }
 
+        if (ctx.exists) IPreContextACL(address(acl)).releasePreContext(address(dataVault),requestId);
         emit PreRequestExpired(requestId, fileId, requester, absentCount);
     }
 
@@ -999,7 +1006,7 @@ contract TElGv2 {
 
     function preExpiryCompensationAmount(uint256 requestId, uint8 count) external view returns (uint256) {
         if (msg.sender != address(this)) revert TElGv2_Error();
-        return IRewardManager_TElGv2(rewardManager).calculatePreExpiryCompensation(requestId, count);
+        return IRewardManager_TElGv2(IPreContextACL(address(acl)).getPreContext(address(dataVault),requestId).rewards).calculatePreExpiryCompensation(requestId, count);
     }
 
     receive() external payable {
@@ -1049,25 +1056,27 @@ contract TElGv2 {
         require(!_preExpired[requestId], "TElGv2: request expired");
         require(!_declaredReady[requestId][msg.sender], "TElGv2: already declared");
 
-        (bool reqExists, bytes32 fileId, , , , , , , , ) = dataVault.getAccessRequest(requestId);
+        (,bool reqExists,,,bytes32 fileId,,,,,) = IPreVaultContext(address(dataVault)).accessRequests(requestId);
         require(reqExists, "TElGv2: unknown request");
         _requirePreWindow(requestId);
 
-        (, , , uint8 threshold, ) = acl.getFilePolicy(fileId);
-        require(_partialGuardians[requestId].length >= uint256(threshold), "TElGv2: threshold not met");
-
-        require(acl.isGuardianForFile(fileId, msg.sender), "TElGv2: not guardian");
+        PreContextTypes.Execution memory ctx = IPreContextACL(address(acl)).getPreContext(address(dataVault),requestId);
+        require(ctx.exists && ctx.protocol == address(this), "TElGv2: wrong protocol");
+        require(_partialGuardians[requestId].length >= uint256(ctx.threshold), "TElGv2: threshold not met");
+        bool selected;
+        for (uint256 i; i < ctx.shares.length; ++i) if (ctx.shares[i].guardian == msg.sender) selected = true;
+        require(selected, "TElGv2: not guardian");
         require(!_partials[requestId][msg.sender].exists, "TElGv2: already submitted");
 
         _declaredReady[requestId][msg.sender] = true;
 
-        if (reputationManager != address(0)) {
-            try IReputationManager_TElGv2(reputationManager).recordPreReadyNotUsed(msg.sender) {} catch {}
+        if (ctx.reputation != address(0)) {
+            try IReputationManager_TElGv2(ctx.reputation).recordPreReadyNotUsed(msg.sender) {} catch {}
         }
-        if (rewardManager != address(0)) {
-            try IRewardManager_TElGv2(rewardManager).creditPreReadyNotUsed(requestId, msg.sender) {} catch {}
+        if (ctx.rewards != address(0)) {
+            try IRewardManager_TElGv2(ctx.rewards).creditPreReadyNotUsed(requestId, msg.sender) {} catch {}
         }
-        _rewardGuardianWork(2);
+        _rewardGuardianWork(ctx.workReward,2);
 
         emit PreReadyDeclared(requestId, fileId, msg.sender);
     }
@@ -1092,8 +1101,7 @@ contract TElGv2 {
     ///      first: a reward swallowed by the catch when gas runs short would let the sender's
     ///      gas estimate settle just below it and skip it forever. The catch only absorbs a
     ///      reward that genuinely fails, so the reward can never block a PRE.
-    function _rewardGuardianWork(uint8 kind) private {
-        address reward = guardianWorkReward;
+    function _rewardGuardianWork(address reward,uint8 kind) private {
         if (reward == address(0)) return;
         if (gasleft() < GUARDIAN_WORK_REWARD_GAS + GUARDIAN_WORK_REWARD_GAS / 63 + 10_000) revert TElGv2_Error();
         address[] memory guardian = new address[](1);
@@ -1101,19 +1109,18 @@ contract TElGv2 {
         try IGuardianWorkReward_TElGv2(reward).credit{gas: GUARDIAN_WORK_REWARD_GAS}(guardian, kind) {} catch {}
     }
 
-    function _isGuardianActive(address guardian) internal view returns (bool) {
-        if (guardianShareProof == address(0)) {
+    function _isGuardianActive(address guardian,address proofSource,uint256 maxInactivity) internal view returns (bool) {
+        if (proofSource == address(0)) {
             return false;
         }
-        try IGuardianShareProof_TElGv2(guardianShareProof).lastProofAt(guardian) returns (uint256 lastProof) {
-            return lastProof > 0 && block.timestamp - lastProof <= maxInactivitySeconds;
+        try IGuardianShareProof_TElGv2(proofSource).lastProofAt(guardian) returns (uint256 lastProof) {
+            return lastProof > 0 && block.timestamp - lastProof <= maxInactivity;
         } catch {
             return false;
         }
     }
 
-    function _requireActiveStakedGuardian(address guardian) internal view {
-        address registry = acl.guardianRegistry();
+    function _requireActiveStakedGuardian(address guardian,address registry) internal view {
         if (registry != address(0)) {
             require(IGuardianRegistry_TElGv2(registry).isActiveGuardian(guardian), "TElGv2: guardian not eligible");
         }

@@ -25,6 +25,8 @@
 //
 pragma solidity ^0.8.37;
 
+import "./PreContextTypes.sol";
+
 import "./governance/FileTrustOwnable.sol";
 import "./PayoutLib.sol";
 
@@ -867,14 +869,14 @@ contract RewardManager is FileTrustOwnable {
 
     function creditPreReadyNotUsed(uint256 requestId, address guardian) external onlyAuthorizedRewarder {
         require(guardian != address(0), "RewardManager: zero guardian");
-        uint256 amount = _suToWei(preReadyNotUsedSu);
+        (,uint256 units,uint256 amount,) = _preTerms(requestId);
         if (amount == 0 || _accessEscrow[requestId] < amount) return;
         (bytes32 fileId, , ) = _requestContext(requestId);
         _accessEscrow[requestId] -= amount;
         _claimable[guardian] += amount;
         _earnedByPolicy[fileId][guardian] += amount;
         _earnedByAccessRequest[requestId][guardian] += amount;
-        emit GuardianAccessRewardCredited(requestId, fileId, guardian, ACTION_V2_PRE_READY_NOT_USED, preReadyNotUsedSu, amount);
+        emit GuardianAccessRewardCredited(requestId, fileId, guardian, ACTION_V2_PRE_READY_NOT_USED, units, amount);
     }
 
     function calculatePreExpiryCompensation(uint256 requestId, uint8 inactiveAbsentCount)
@@ -888,7 +890,7 @@ contract RewardManager is FileTrustOwnable {
         uint256 alreadyPaid = deposited > unspent
             ? deposited - unspent
             : 0;
-        uint256 requesterGasWei = estimatedGasPreRequest * fixedGasPriceWei;
+        (,,,uint256 requesterGasWei) = _preTerms(requestId);
         return (alreadyPaid + requesterGasWei) / uint256(inactiveAbsentCount);
     }
 
@@ -1253,17 +1255,9 @@ contract RewardManager is FileTrustOwnable {
             uint256 overheadGas,
             uint256 reimbursableGas,
             uint256 incentiveServiceUnits,
-            bool usedGuardianSpecificPrice
-        ) = _calculateRewardForGuardian(guardian, actionType, measuredGas);
-        // The price a Guardian had when the request was paid for is the most it is paid
-        // for it: raising its price during the request takes nothing more from the
-        // requester and leaves the other Guardians' share of the escrow in place.
-        uint256 quoted = _quotedPreSuPlusOne[requestId][guardian];
-        if (quoted != 0 && incentiveServiceUnits >= quoted) {
-            incentiveServiceUnits = quoted - 1;
-            incentiveWei = _suToWei(incentiveServiceUnits);
-            amount = gasReimbursementWei + incentiveWei;
-        }
+            bool usedGuardianSpecificPrice,
+            uint256 fundingRate
+        ) = IPreContextACL(address(acl)).calculatePreReward(address(dataVault),requestId,guardian,actionType,measuredGas);
         require(_accessEscrow[requestId] >= amount, "RewardManager: insufficient access escrow");
         _accessEscrow[requestId] -= amount;
         _claimable[guardian] += amount;
@@ -1282,34 +1276,35 @@ contract RewardManager is FileTrustOwnable {
             incentiveWei,
             amount
         );
-        emit GuardianRewardPricingUsed(guardian, actionType, incentiveServiceUnits, usedGuardianSpecificPrice, suToWeiRate);
+        emit GuardianRewardPricingUsed(guardian, actionType, incentiveServiceUnits, usedGuardianSpecificPrice, fundingRate);
+    }
+
+    function _preTerms(uint256 requestId) private view returns (uint256,uint256,uint256,uint256) {
+        return IPreContextACL(address(acl)).prePricing(address(dataVault),requestId);
     }
 
     function _depositAccessEscrow(uint256 requestId, address payer, uint256 amount) internal {
         require(amount > 0, "RewardManager: zero deposit");
-        (bytes32 fileId, address requester, uint256 batchId) = _requestContext(requestId);
+        (bytes32 fileId, address requester, ) = _requestContext(requestId);
         require(payer == requester, "RewardManager: not request payer");
         require(!_accessEscrowComplete[requestId], "RewardManager: access complete");
         require(dataVault.isAccessRequestAuthorized(requestId),
             "RewardManager: request not authorized");
         if (_depositedByAccessRequest[requestId] == 0) {
             dataVault.admitAccessRequest(requestId);
-            address[] memory guardians = _policyGuardians(fileId);
-            for (uint256 i = 0; i < guardians.length; i++) {
-                _quotedPreSuPlusOne[requestId][guardians[i]] =
-                    _guardianIncentiveSu(guardians[i], ACTION_V2_PRE_BATCH_PARTIAL) + 1;
-            }
+
         }
         _accessEscrow[requestId] += amount;
         _depositedByAccessRequest[requestId] += amount;
-        require(_accessEscrow[requestId] >= estimateV2PreEscrow(fileId, batchId), "RewardManager: access escrow too low");
+        (uint256 required,,,) = _preTerms(requestId);
+        require(_accessEscrow[requestId] >= required, "RewardManager: access escrow too low");
         emit AccessEscrowDeposited(requestId, fileId, requester, amount, _accessEscrow[requestId]);
     }
 
     function _requestContext(uint256 requestId) internal view returns (bytes32 fileId, address requester, uint256 batchId) {
         require(address(dataVault) != address(0), "RewardManager: DataVault not set");
         bool exists;
-        (exists, fileId, requester, batchId, , , , , , ) = dataVault.getAccessRequest(requestId);
+        (requester, exists, , , fileId, batchId, , , , ) = IPreVaultContext(address(dataVault)).accessRequests(requestId);
         require(exists, "RewardManager: unknown request");
     }
 
