@@ -18,3 +18,7 @@ environment, node state, log or backup. Use empty required fields and loopback o
 reserved example endpoints in configuration templates.
 
 Preserve the license and copyright notices applicable to each component.
+
+## Performance and compatibility
+
+Apply [Engineering Efficiency Policy](docs/engineering-efficiency-policy.md). Include matched performance measurements, complete workflow and history-scale costs, approved operation-specific budgets, and ABI/storage compatibility. Unapproved overruns cannot receive unconditional acceptance.
