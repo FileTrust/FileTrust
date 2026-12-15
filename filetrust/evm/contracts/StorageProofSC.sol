@@ -307,11 +307,9 @@ contract StorageProofSC {
 
     mapping(bytes32 => PartitionInfo)                                    public partitions;
     mapping(bytes32 => mapping(uint64 => PartitionChallengeInfo))        public partitionChallenges;
-    /// @dev Shared (not per-partition) deterministic-challenge anchor, lazily fixed the
-    /// first time anyone calls ensureRoundChallengeAnchor() for that round. Before that
-    /// call, blockhash(block.number - 1) for whatever block ends up executing it is not
-    /// knowable by anyone, so no partition's round-`round` deterministic seed can be
-    /// computed before the round has actually started.
+    /// @dev Immutable shared anchor established only during its own current round.
+    /// A zero entry is not an admitted recurring challenge. Existing blockhash
+    /// entropy assumptions remain unchanged; this is not a randomness beacon.
     mapping(uint64 => bytes32)                                           public roundChallengeAnchor;
     /// @dev Tracks rounds already proven via the deterministic path (no ChallengeInfo stored).
     mapping(bytes32 => mapping(uint64 => bool))                          private partitionDetProven;
@@ -524,20 +522,15 @@ contract StorageProofSC {
         return uint64(block.timestamp / proofPeriodSeconds);
     }
 
-    /// @notice Lazily fixes the shared deterministic-challenge anchor for `round`, the
-    /// first time anyone calls this for that round. Anyone may call it (no proof, cheap);
-    /// it takes no side on which partition/VK benefits. Until it has been called for a
-    /// given round, that round's deterministic seed is unknowable by anyone, including
-    /// every VK — closing the gap where the old fixed-at-registration anchor let a VK (or
-    /// anyone) precompute a future round's exact challenge far in advance. A VK's normal
-    /// flow becomes: once its round starts, call this once (if nobody else already has),
-    /// then read expectedPartitionPublicInputsDeterministic, then build and submit its proof.
+    /// @notice Establish a missing anchor only in the actual current round.
+    /// Cached anchors remain immutable and readable after a round finishes.
+    /// VKs must establish a nonzero anchor before preparing recurring work.
     function ensureRoundChallengeAnchor(uint64 round) public returns (bytes32 anchor) {
         anchor = roundChallengeAnchor[round];
         if (anchor != bytes32(0)) return anchor;
         // Custom error, not a require string: this contract is close to the EIP-170
         // code-size limit and revert strings cost bytecode (see production_contract_size.test.js).
-        if (round > currentRound()) revert StorageProofInvariant(31);
+        if (round != currentRound()) revert StorageProofInvariant(31);
         anchor = blockhash(block.number - 1);
         if (anchor == bytes32(0)) return anchor; // unavailable this block; retry next tx
         roundChallengeAnchor[round] = anchor;
@@ -661,10 +654,7 @@ contract StorageProofSC {
         p.lastProvenContentHash = contentHash;
         p.updatedAt = uint64(block.timestamp);
         partitionLastCurrentProofAt[pKey] = uint64(block.timestamp);
-        if (!partitionRoundCredited[pKey][round]) {
-            partitionRoundCredited[pKey][round] = true;
-            _tryRecordProofSuccess(p.vk);
-        }
+        _creditPartitionProof(pKey, round, p.vk);
     }
 
     // ─── Per-sector functions (unchanged) ────────────────────────────────────
@@ -945,7 +935,7 @@ contract StorageProofSC {
     function openPartitionChallenge(bytes32 pKey, uint64 round) external onlyEligibleVK returns (bytes32 seed) {
         PartitionInfo storage p = partitions[pKey];
         require(p.vk == msg.sender && p.active && p.expiration > block.timestamp);
-        require(round <= currentRound() + 1);
+        require(round == currentRound());
         PartitionChallengeInfo storage c = partitionChallenges[pKey][round];
         require(!c.exists);
         seed = keccak256(abi.encodePacked(blockhash(block.number-1), block.prevrandao, address(this), block.chainid, pKey, round, msg.sender));
@@ -972,9 +962,10 @@ contract StorageProofSC {
         if (!zkValid) { _handleWrongProof(msg.sender); return; }
         c.proven = true; c.provenContentHash = p.contentHash;
         partitionContentProven[pKey][round][p.contentHash] = true;
-        p.lastProofRound = round; p.lastProvenContentHash = p.contentHash; p.updatedAt = uint64(block.timestamp);
+        if (round > p.lastProofRound) p.lastProofRound = round;
+        p.lastProvenContentHash = p.contentHash; p.updatedAt = uint64(block.timestamp);
         partitionLastCurrentProofAt[pKey] = uint64(block.timestamp);
-        _tryRecordProofSuccess(msg.sender);
+        _creditPartitionProof(pKey, round, msg.sender);
         emit PartitionProofSubmitted(pKey, msg.sender, round, c.seed);
     }
 
@@ -988,8 +979,8 @@ contract StorageProofSC {
     // ─── Deterministic single-tx partition proof path ─────────────────────────
 
     /// @notice Compute the deterministic challenge seed for a partition/round.
-    /// Uses the challenge anchor captured at registration time.
-    /// seed = keccak256(address(this), chainid, pKey, keccak256(sectorRoots), round, anchor)
+    /// Combines the partition anchor with the stored shared round anchor.
+    /// This view derives inputs; submission independently admits the round/anchor.
     function computePartitionDetSeed(bytes32 pKey, uint64 round) public view returns (bytes32 seed) {
         PartitionInfo storage p = partitions[pKey];
         if (p.vk == address(0)) revert StorageProofInvariant(13);
@@ -1017,12 +1008,12 @@ contract StorageProofSC {
         if (p.vk != msg.sender) revert StorageProofInvariant(17);
         if (!p.active) revert StorageProofInvariant(18);
         if (p.expiration <= block.timestamp) revert StorageProofInvariant(21);
-        if (round > currentRound() + 1) revert StorageProofInvariant(22);
+        if (round != currentRound()) revert StorageProofInvariant(22);
         if (partitionContentProven[pKey][round][p.contentHash]) {
             emit PartitionProofAlreadyAccepted(pKey, msg.sender, round, p.contentHash);
             return;
         }
-        if (p.challengeAnchor == bytes32(0)) revert StorageProofInvariant(23);
+        if (p.challengeAnchor == bytes32(0) || roundChallengeAnchor[round] == bytes32(0)) revert StorageProofInvariant(23);
         if (address(partitionVerifier) == address(0)) revert StorageProofInvariant(24);
 
         bytes32 detSeed = _computePartitionDetSeed(pKey, p, round);
@@ -1037,14 +1028,19 @@ contract StorageProofSC {
         p.lastProvenContentHash = p.contentHash;
         p.updatedAt      = uint64(block.timestamp);
         partitionLastCurrentProofAt[pKey] = uint64(block.timestamp);
-        if (!partitionRoundCredited[pKey][round]) {
-            partitionRoundCredited[pKey][round] = true;
-            _tryRecordProofSuccess(msg.sender);
-        }
+        _creditPartitionProof(pKey, round, msg.sender);
         emit PartitionProofSubmittedDeterministic(pKey, msg.sender, round, detSeed);
     }
 
     // ─── Internal helpers ─────────────────────────────────────────────────────
+
+    /// @dev All partition proof paths share the existing one-credit-per-round rule.
+    function _creditPartitionProof(bytes32 pKey, uint64 round, address vk) internal {
+        if (!partitionRoundCredited[pKey][round]) {
+            partitionRoundCredited[pKey][round] = true;
+            _tryRecordProofSuccess(vk);
+        }
+    }
 
     function _tryRecordProofSuccess(address vk) internal {
         lastProofAt[vk] = uint64(block.timestamp);
@@ -1118,8 +1114,8 @@ contract StorageProofSC {
         // Domain-separated by contract address and chain id to prevent cross-chain replay.
         // Commits to sector roots via their keccak hash so challenge depends on registered data.
         // p.challengeAnchor still varies the seed across content versions (unchanged purpose).
-        // roundChallengeAnchor[round] is the part that makes THIS round unpredictable before
-        // ensureRoundChallengeAnchor(round) has been called at least once — see that function.
+        // The shared anchor is established in its own round and cannot be replaced.
+        // Submission rejects an absent anchor; this view does not admit proof work.
         bytes32 rootsHash = keccak256(abi.encodePacked(p.sectorRoots));
         return keccak256(abi.encodePacked(
             address(this),
