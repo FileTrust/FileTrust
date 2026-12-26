@@ -26,6 +26,7 @@
 pragma solidity ^0.8.37;
 
 import "./governance/FileTrustOwnable.sol";
+import "./GuardianPolicyIndex.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "./BabyJubjub.sol";
 
@@ -218,6 +219,8 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
     uint8 private constant _EPOCH_MISS_REPUTATION = 2;   // the miss cost its reputation penalty
     uint8 private constant _EPOCH_MISS_SLASH = 4;        // the miss cost its stake slash
 
+    GuardianPolicyIndex public policyIndex;
+
     event AccessControlSet(address indexed acl);
     event CoordinatorV2Set(address indexed coordinatorV2);
     event RewardManagerSet(address indexed rewardManager);
@@ -294,6 +297,7 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
     constructor(address aclAddress, address coordinatorV2Address) Ownable(msg.sender) {
         require(aclAddress != address(0), "ShareProof: zero ACL");
         require(coordinatorV2Address != address(0), "ShareProof: zero coordinator");
+        policyIndex = new GuardianPolicyIndex();
         acl = IAccessControlFT_ShareProof(aclAddress);
         coordinatorV2 = IZkDkgCoordinatorV2_ShareProof(coordinatorV2Address);
         emit AccessControlSet(aclAddress);
@@ -404,6 +408,7 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
             durationDays: uint64(durationDays)
         });
 
+        policyIndex.syncPolicy(policyId);
         emit PolicyServicePeriodSet(policyId, dataOwner, serviceStart, serviceEnd, durationDays);
     }
 
@@ -640,6 +645,7 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
         uint32 stretchIndex = ext.custodyStretch;
 
         period.serviceEnd = ext.newServiceEnd;
+        policyIndex.syncPolicy(policyId);
         period.durationDays =
             uint64((uint256(period.serviceEnd) - uint256(period.serviceStart)) / 1 days);
 
@@ -681,18 +687,13 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
         if (!_guardianTrackedForPolicy[policyId][msg.sender]) {
             _guardianTrackedForPolicy[policyId][msg.sender] = true;
             _guardianPolicyIds[msg.sender].push(policyId);
+            policyIndex.track(msg.sender, policyId);
         }
     }
 
     function hasActiveGuardianObligations(address guardian) public view returns (bool) {
         if (acl.hasPendingPreObligation(guardian)) return true;
-        bytes32[] storage policyIds = _guardianPolicyIds[guardian];
-        for (uint256 i = 0; i < policyIds.length; i++) {
-            if (_hasActiveGuardianObligation(policyIds[i], guardian)) {
-                return true;
-            }
-        }
-        return false;
+        return policyIndex.hadObligation(guardian, block.timestamp, block.timestamp, false);
     }
 
     function hadActiveObligationInEpoch(address guardian, uint256 epoch) external view returns (bool) {
@@ -760,23 +761,7 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
     }
 
     function getEligiblePolicies(address guardian, uint256 proofEpoch) public view returns (bytes32[] memory) {
-        bytes32[] storage policyIds = _guardianPolicyIds[guardian];
-        uint256 count = 0;
-        for (uint256 i = 0; i < policyIds.length; i++) {
-            if (_isPolicyEligible(policyIds[i], guardian, proofEpoch)) {
-                count++;
-            }
-        }
-
-        bytes32[] memory eligible = new bytes32[](count);
-        uint256 out = 0;
-        for (uint256 i = 0; i < policyIds.length; i++) {
-            if (_isPolicyEligible(policyIds[i], guardian, proofEpoch)) {
-                eligible[out] = policyIds[i];
-                out++;
-            }
-        }
-        return eligible;
+        return policyIndex.eligiblePolicies(guardian, proofEpoch);
     }
 
     function isPolicyEligibleForGuardian(bytes32 policyId, address guardian, uint256 proofEpoch)
@@ -1179,7 +1164,12 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
         );
         require(!_hasValidProofForEpoch(guardian, epoch), "ShareProof: proof was submitted");
         require(_hadActiveObligationInEpoch(guardian, epoch), "ShareProof: no obligations in epoch");
+        uint8 before = _epochOutcome[guardian][epoch];
         require(_chargeMissedEpoch(bytes32(0), 0, guardian, epoch, true), "ShareProof: miss already charged");
+        // A retry of an already partially enforced miss must make progress.
+        // Otherwise RPC estimation can select the cheap caught-failure path.
+        // Initial reports retain their existing best-effort liveness and amounts.
+        require(before == 0 || _epochOutcome[guardian][epoch] != before, "ShareProof: enforcement pending");
     }
 
     /**
@@ -1302,6 +1292,7 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
         _proofRecordMeta[_versionedPolicy(policyId, publicShare.shareVersion)][keyEpoch][msg.sender][proofEpoch] = meta;
         // The legacy getter remains immutable historical evidence of the first attempt.
         if (!_metaSubmitted(_proofRecordMeta[policyId][keyEpoch][msg.sender][proofEpoch])) {
+            policyIndex.recordAttempt(msg.sender, policyId, proofEpoch, keyEpoch);
             _proofRecordMeta[policyId][keyEpoch][msg.sender][proofEpoch] = meta;
         }
         bool rewarded = _hasValidProofForEpoch(msg.sender, proofEpoch);
@@ -1531,35 +1522,13 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
     }
 
     function _hadActiveObligationInEpoch(address guardian, uint256 epoch) internal view returns (bool) {
-        uint256 epochStart = epoch * proofPeriodSeconds;
-        uint256 epochEnd   = (epoch + 1) * proofPeriodSeconds;
-        bytes32[] storage policyIds = _guardianPolicyIds[guardian];
-        for (uint256 i = 0; i < policyIds.length; i++) {
-            PolicyServicePeriod storage period = _policyServicePeriods[policyIds[i]];
-            if (period.exists && period.serviceStart < epochEnd && period.serviceEnd > epochStart) {
-                (bool sel, ) = _shareIndexOfGuardian(policyIds[i], guardian);
-                if (sel) return true;
-            }
-        }
-        return false;
+        return policyIndex.hadObligation(guardian, epoch * proofPeriodSeconds, (epoch + 1) * proofPeriodSeconds, true);
     }
 
     // ────────────────────────────────────────────────────────────────────────────
 
     function _validateGuardianAvailability(address[] memory guardians, uint256 durationDays) internal view {
-        address registry = acl.guardianRegistry();
-        if (registry == address(0)) {
-            return;
-        }
-        for (uint256 i = 0; i < guardians.length; i++) {
-            try IGuardianRegistry_ShareProof(registry).getGuardianAvailability(guardians[i])
-                returns (uint256 maxServiceDays, bool, bool exists)
-            {
-                require(!exists || maxServiceDays == 0 || durationDays <= maxServiceDays, "ShareProof: guardian duration unavailable");
-            } catch {
-                // Older registry deployments do not expose availability yet.
-            }
-        }
+        policyIndex.validateAvailability(guardians, durationDays);
     }
 
     function _requireSubmittedPolicySelected(
@@ -1568,35 +1537,7 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
         bytes32 challengeBlockHash,
         bytes32 submittedPolicyId
     ) internal view returns (uint32 selectedKeyEpoch, uint8 selectedShareIndex) {
-        bytes32[] storage policyIds = _guardianPolicyIds[guardian];
-        uint256 eligibleCount = 0;
-        uint256 submittedIndex = type(uint256).max;
-
-        for (uint256 i = 0; i < policyIds.length; i++) {
-            (bool eligible, uint32 keyEpoch, uint8 shareIndex, bool submitted, ) =
-                _policyEligibilityInfo(policyIds[i], guardian, proofEpoch);
-            require(!submitted, "ShareProof: epoch proof already submitted");
-            if (eligible) {
-                if (policyIds[i] == submittedPolicyId) {
-                    submittedIndex = eligibleCount;
-                    selectedKeyEpoch = keyEpoch;
-                    selectedShareIndex = shareIndex;
-                }
-                eligibleCount++;
-            }
-        }
-
-        require(eligibleCount > 0, "ShareProof: no eligible policy");
-        require(submittedIndex != type(uint256).max, "ShareProof: policy not selected");
-        if (!proofWindowEnforced) {
-            uint256 selectedIndex = uint256(keccak256(abi.encodePacked(
-                challengeBlockHash,
-                guardian,
-                proofEpoch,
-                eligibleCount
-            ))) % eligibleCount;
-            require(submittedIndex == selectedIndex, "ShareProof: policy not selected");
-        }
+        return policyIndex.requireSubmittedPolicySelected(guardian, proofEpoch, challengeBlockHash, submittedPolicyId, proofWindowEnforced);
     }
 
     function _guardianAt(bytes32 policyId, uint8 shareIndex) internal view returns (address guardian) {
@@ -1625,7 +1566,7 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
     }
 
     function _policyEligibilityInfo(bytes32 policyId, address guardian, uint256 proofEpoch)
-        internal
+        public
         view
         returns (bool eligible, uint32 keyEpoch, uint8 shareIndex, bool submitted, bool valid)
     {
@@ -1674,18 +1615,7 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
     }
 
     function _hasSubmittedProofForEpoch(address guardian, uint256 proofEpoch) internal view returns (bool) {
-        bytes32[] storage policyIds = _guardianPolicyIds[guardian];
-        for (uint256 i = 0; i < policyIds.length; i++) {
-            (bool keyExists, bool finalized, , , , uint32 keyEpoch, , , ) = coordinatorV2.getV2Key(policyIds[i]);
-            if (
-                keyExists
-                    && finalized
-                    && _metaSubmitted(_proofRecordMeta[policyIds[i]][keyEpoch][guardian][proofEpoch])
-            ) {
-                return true;
-            }
-        }
-        return false;
+        return policyIndex.hasSubmitted(guardian, proofEpoch);
     }
 
     /// @dev Only a valid proof settles an epoch. An invalid one still blocks a second

@@ -897,6 +897,20 @@ async function main() {
     }
   }
 
+  let guardianPolicyIndexAddress = null;
+  if (guardianShareProofAddress) {
+    const shareProof = await ethers.getContractAt("GuardianShareProof", guardianShareProofAddress);
+    guardianPolicyIndexAddress = await shareProof.policyIndex();
+    await (await acl.setGuardianPolicyIndex(guardianPolicyIndexAddress)).wait();
+    const index = await ethers.getContractAt("GuardianPolicyIndex", guardianPolicyIndexAddress);
+    if ((await acl.guardianPolicyIndex()).toLowerCase() !== guardianPolicyIndexAddress.toLowerCase()
+        || (await index.shareProof()).toLowerCase() !== guardianShareProofAddress.toLowerCase()
+        || (await index.acl()).toLowerCase() !== aclAddress.toLowerCase()) {
+      throw new Error("Guardian history index reciprocal binding mismatch");
+    }
+    console.log("GuardianPolicyIndex bound to ACL and GuardianShareProof:", guardianPolicyIndexAddress);
+  }
+
   let telgAddress = null;
   if (deployLegacy && dkgAddress) {
     try {
@@ -1930,6 +1944,7 @@ async function main() {
     ZkDkgDisputeManager: zkDkgDisputeManagerAddress,
     ZkDkgCoordinatorV2: zkDkgCoordinatorV2Address,
     GuardianShareProof: guardianShareProofAddress,
+    GuardianPolicyIndex: guardianPolicyIndexAddress,
     TElGv2: telgV2Address,
     ReputationManager: reputationManagerAddress,
     StakingManager: stakingManagerAddress,
@@ -2337,6 +2352,7 @@ async function main() {
       ZkDkgDisputeManager: zkDkgDisputeManagerAddress || "",
       ZkDkgCoordinatorV2: zkDkgCoordinatorV2Address || "",
       GuardianShareProof: guardianShareProofAddress || "",
+      GuardianPolicyIndex: guardianPolicyIndexAddress || "",
       StorageProofSC: storageProofAddress || "",
       CapacityProofSC: capacityProofAddress || "",
       CapacityCertificationSC: capacityCertificationAddress || "",
