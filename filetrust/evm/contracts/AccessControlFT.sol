@@ -50,6 +50,12 @@ interface IPossessionKeyFT {
     function getV2SharePublicKeyFull(bytes32,uint32,uint32,uint8) external view returns (bool,address,uint8,uint256,uint256);
 }
 
+interface IGuardianPolicyIndexACL {
+    function acl() external view returns (address);
+    function registrationCount() external view returns (uint256);
+    function syncPolicy(bytes32 policy) external;
+}
+
 contract AccessControlFT is FileTrustOwnable, FileTrustDeprecatable {
     // enum Role { None=0, Shareholder=1, DataOwner=2, Requester=3 }
     enum Role {
@@ -152,6 +158,19 @@ contract AccessControlFT is FileTrustOwnable, FileTrustDeprecatable {
     // OLD events, kept
     // ---------------------------------------------------------------------
 
+    error GuardianHistoryBinding();
+
+    function setGuardianPolicyIndex(address index) external onlyOwner {
+        if (guardianPolicyIndex != address(0)
+            || IGuardianPolicyIndexACL(index).acl() != address(this)
+            || IGuardianPolicyIndexACL(index).registrationCount() != 0) revert GuardianHistoryBinding();
+        guardianPolicyIndex = index;
+    }
+
+    function _syncGuardianHistory(bytes32 policy) private {
+        if (guardianPolicyIndex != address(0)) IGuardianPolicyIndexACL(guardianPolicyIndex).syncPolicy(policy);
+    }
+
     event RoleUpdated(address indexed account, Role role);
 
     event KeyGenRequested(address indexed dataOwner);
@@ -202,6 +221,8 @@ contract AccessControlFT is FileTrustOwnable, FileTrustDeprecatable {
     // OZ v5 style Ownable
     mapping(address => mapping(uint256 => PreContextTypes.Execution)) private _preContexts;
     mapping(address => uint256) private _pendingPreObligations;
+    // New state is appended after all historical PRE context/obligation slots.
+    address public guardianPolicyIndex;
 
     constructor() Ownable(msg.sender) {}
 
@@ -475,6 +496,7 @@ contract AccessControlFT is FileTrustOwnable, FileTrustDeprecatable {
 
         policy.threshold = threshold;
 
+        _syncGuardianHistory(fileId);
         emit FilePolicyUpdated(fileId, policy.dataOwner, threshold, selectedGuardians.length);
     }
 
@@ -509,6 +531,7 @@ contract AccessControlFT is FileTrustOwnable, FileTrustDeprecatable {
         }
 
         _filePolicies[fileId].active = active;
+        _syncGuardianHistory(fileId);
         emit FilePolicyStatusChanged(fileId, active);
     }
 

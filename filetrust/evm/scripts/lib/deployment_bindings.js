@@ -62,6 +62,24 @@ export const DEPLOYMENT_BINDINGS = {
   StorageRegistrationTimeout: { vkEscrow: 'VKEscrow', fileRegistration: 'FileRegistrationSC' },
 };
 
+// The auxiliary index is present only in the new Guardian-history generation.
+// Older generations keep their original binding graph and obligations.
+export async function validateGuardianHistoryBindings(ethers, contracts, instances) {
+  const address = contracts.GuardianPolicyIndex;
+  if (!address) return false;
+  if (!ethers.isAddress(address) || address === ethers.ZeroAddress) throw new Error('Invalid Guardian history index');
+  const code = await ethers.provider.getCode(address);
+  if (code === '0x' || (code.length-2)/2 > 24576) throw new Error('Invalid Guardian history runtime');
+  const index = await ethers.getContractAt('GuardianPolicyIndex', address);
+  for (const [actual, expected] of [
+    [await instances.GuardianShareProof.policyIndex(), address],
+    [await instances.AccessControlFT.guardianPolicyIndex(), address],
+    [await index.shareProof(), contracts.GuardianShareProof],
+    [await index.acl(), contracts.AccessControlFT],
+  ]) if (actual.toLowerCase() !== expected.toLowerCase()) throw new Error('Guardian history reciprocal binding mismatch');
+  return true;
+}
+
 export async function validateDeploymentBindings(ethers, deployed) {
   const { contracts, governance } = deployed;
   const instances = {};
@@ -84,6 +102,7 @@ export async function validateDeploymentBindings(ethers, deployed) {
       }
     }
   }
+  await validateGuardianHistoryBindings(ethers, contracts, instances);
   const { StakingManager: staking, RewardManager: rewards, ReputationManager: reputation } = instances;
   if (!await staking.slashersBound() || !await rewards.rewardersBound()) {
     throw new Error('Deployment permissions were not finalized');
