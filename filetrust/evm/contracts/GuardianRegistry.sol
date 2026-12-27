@@ -236,8 +236,8 @@ contract GuardianRegistry is FileTrustOwnable, FileTrustDeprecatable {
     }
 
     function setReputationManager(address manager) external onlyOwner {
+        _dependencyUpdated(address(reputationManager), address(manager));
         reputationManager = manager;
-        emit ManagerUpdated("REPUTATION_MANAGER", manager);
     }
 
     function setStakingManager(address manager) external onlyOwner {
@@ -245,23 +245,23 @@ contract GuardianRegistry is FileTrustOwnable, FileTrustDeprecatable {
         require(manager.code.length != 0, "Registry: invalid staking manager");
         // Before anyone registers, so no stake held here is ever stranded behind it.
         require(_guardianList.length == 0, "Registry: guardians already registered");
+        _dependencyUpdated(address(stakingManager), address(manager));
         stakingManager = manager;
-        emit ManagerUpdated("STAKING_MANAGER", manager);
     }
 
     function setRewardManager(address manager) external onlyOwner {
+        _dependencyUpdated(address(rewardManager), address(manager));
         rewardManager = manager;
-        emit ManagerUpdated("REWARD_MANAGER", manager);
     }
 
     function setPricingManager(address manager) external onlyOwner {
+        _dependencyUpdated(address(pricingManager), address(manager));
         pricingManager = manager;
-        emit ManagerUpdated("PRICING_MANAGER", manager);
     }
 
     function setGuardianShareProof(address shareProof) external onlyOwner {
+        _dependencyUpdated(address(guardianShareProof), address(shareProof));
         guardianShareProof = shareProof;
-        emit ManagerUpdated("GUARDIAN_SHARE_PROOF", shareProof);
     }
 
     function registerGuardian(
@@ -908,5 +908,10 @@ contract GuardianRegistry is FileTrustOwnable, FileTrustDeprecatable {
             disputesValue,
             g.lastHeartbeat
         );
+    }
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }

@@ -25,6 +25,7 @@
 //
 pragma solidity ^0.8.37;
 
+
 import {ProofAuthorityDomains} from "./ProofAuthorityDomains.sol";
 
 import "./IStorageProofVerifier.sol";
@@ -338,7 +339,8 @@ contract StorageProofSC {
 
     // ─── Modifiers ────────────────────────────────────────────────────────────
 
-    modifier onlyOwner() { if (msg.sender != owner) revert StorageProofInvariant(1); _; }
+    modifier onlyOwner() { _requireOwner(); _; }
+    function _requireOwner() private view { require(msg.sender == owner); }
     modifier onlySectorVk(bytes32 sk) { if (sectors[sk].vk != msg.sender) revert StorageProofInvariant(2); _; }
     error ContractDeprecated();
 
@@ -365,23 +367,33 @@ contract StorageProofSC {
         emit VerifierUpdated(verifier_);
     }
 
+    /// @notice Nominate a successor; nominate the current owner to cancel.
     function transferOwnership(address newOwner) external onlyOwner {
         require(newOwner != address(0));
-        owner = newOwner;
+        address successor = newOwner == msg.sender ? address(0) : newOwner;
+        _pendingOwner = uint160(successor);
+        emit OwnershipTransferStarted(msg.sender, successor);
+    }
+
+    function acceptOwnership() external {
+        require(uint160(msg.sender) == _pendingOwner);
+        delete _pendingOwner;
+        emit OwnershipTransferred(owner, msg.sender);
+        owner = msg.sender;
     }
 
     // Verifiers are bound once (Phase 2, D8): a FileTrustVerifierRouter replaces keys with a
     // bounded transition window, so no single call can swap one under work in flight.
     function setVerifier(address v) external onlyOwner {
         require(v != address(0) && address(verifier) == address(0));
+        _dependencyUpdated(address(verifier), v);
         verifier = IStorageProofVerifier(v);
-        emit VerifierUpdated(v);
     }
 
     function setPartitionVerifier(address v) external onlyOwner {
         require(v != address(0) && address(partitionVerifier) == address(0));
+        _dependencyUpdated(address(partitionVerifier), v);
         partitionVerifier = IStorageProofVerifier(v);
-        emit PartitionVerifierUpdated(v);
     }
 
     function setProofPeriod(uint64 period, uint64 deadline, uint16 maxC) external onlyOwner {
@@ -407,40 +419,43 @@ contract StorageProofSC {
     }
 
     function setReputationManager(address rm) external onlyOwner {
+        _dependencyUpdated(address(reputationManager), rm);
         reputationManager = rm;
-        emit ReputationManagerSet(rm);
     }
 
     function setRewardManager(address rm) external onlyOwner {
+        _dependencyUpdated(address(rewardManager), rm);
         rewardManager = rm;
     }
 
     function setStakingManager(address sm) external onlyOwner {
+        _dependencyUpdated(address(stakingManager), sm);
         stakingManager = sm;
     }
 
     function setVaultKeeperRegistry(address vkr) external onlyOwner {
+        _dependencyUpdated(address(vaultKeeperRegistry), vkr);
         vaultKeeperRegistry = vkr;
     }
 
     function setFileRegistrationGuard(address fr, bool required) external onlyOwner {
+        _dependencyUpdated(address(fileRegistration), fr);
         fileRegistration = fr;
         dataLifecycleGuardRequired = required;
-        emit FileRegistrationGuardSet(fr, required);
     }
 
     function setCapacityProof(address capacityProof_) external onlyOwner {
         if (capacityProof_ == address(0)) revert StorageProofInvariant(6);
         if (capacityProof != address(0)) revert StorageProofInvariant(7);
+        _dependencyUpdated(address(capacityProof), capacityProof_);
         capacityProof = capacityProof_;
-        emit CapacityProofContractSet(capacityProof_);
     }
 
     function setPartitionSnapshotProof(address snapshotProof_) external onlyOwner {
         if (snapshotProof_ == address(0)) revert StorageProofInvariant(8);
         if (partitionSnapshotProof != address(0)) revert StorageProofInvariant(9);
+        _dependencyUpdated(address(partitionSnapshotProof), snapshotProof_);
         partitionSnapshotProof = snapshotProof_;
-        emit PartitionSnapshotProofContractSet(snapshotProof_);
     }
 
     function setDeletionRelease(address deletionRelease_) external onlyOwner {
@@ -449,8 +464,8 @@ contract StorageProofSC {
         if (deletionRelease != address(0)) revert DeletionReleaseInvariant(3);
         if (IDeletionRelease_SP(deletionRelease_).storageProof() != address(this))
             revert DeletionReleaseInvariant(4);
+        _dependencyUpdated(address(deletionRelease), deletionRelease_);
         deletionRelease = deletionRelease_;
-        emit DeletionReleaseSet(deletionRelease_);
     }
 
     /// @notice Configure wrong-proof escalation thresholds.
@@ -1350,4 +1365,15 @@ contract StorageProofSC {
         );
     }
 
+
+    // Appended: preserve every pre-existing storage slot and field.
+    uint256 private _pendingOwner;
+    function pendingOwner() external view returns (address) { return address(uint160(_pendingOwner)); }
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
+    }
 }

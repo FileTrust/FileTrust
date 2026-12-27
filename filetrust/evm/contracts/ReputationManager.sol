@@ -304,8 +304,8 @@ contract ReputationManager is FileTrustOwnable {
     /// @notice Bind the StakingManager that penalties slash through, once.
     function setStakingManager(address manager) external onlyOwner {
         require(stakingManager == address(0) && manager.code.length != 0, "Reputation: bad staking manager");
+        _dependencyUpdated(address(stakingManager), address(manager));
         stakingManager = manager;
-        emit StakingManagerUpdated(manager);
     }
 
     /// @notice Set the DKG complaint fine. Zero turns it off; above 1% of the minimum stake
@@ -1099,5 +1099,10 @@ contract ReputationManager is FileTrustOwnable {
             emit VKSeriousPenaltyTriggered(vk, stats.penaltyPoints, uint64(block.timestamp));
             _slashIfConfigured(vk, _takeNewPoints(vk, stats.penaltyPoints, vkPointsSlashed));
         }
+    }
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }

@@ -339,8 +339,8 @@ contract RewardManager is FileTrustOwnable {
     ///         swapping it would redirect access escrow.
     function setDataVault(address dataVaultAddress) external onlyOwner {
         require(address(dataVault) == address(0) && dataVaultAddress.code.length != 0, "RewardManager: bad DataVault");
+        _dependencyUpdated(address(dataVault), address(IDataVault_Rewards(dataVaultAddress)));
         dataVault = IDataVault_Rewards(dataVaultAddress);
-        emit DataVaultSet(dataVaultAddress);
     }
 
     /// @notice Bind the Guardian price list, once. It sets what every credit pays.
@@ -349,8 +349,8 @@ contract RewardManager is FileTrustOwnable {
             address(guardianRegistry) == address(0) && guardianRegistryAddress.code.length != 0,
             "RewardManager: bad GuardianRegistry"
         );
+        _dependencyUpdated(address(guardianRegistry), address(IGuardianRegistryPricing_Rewards(guardianRegistryAddress)));
         guardianRegistry = IGuardianRegistryPricing_Rewards(guardianRegistryAddress);
-        emit GuardianRegistrySet(guardianRegistryAddress);
     }
 
     /// @notice Authorize the protocol contracts that credit work and refund escrow.
@@ -1447,5 +1447,10 @@ contract RewardManager is FileTrustOwnable {
             total += values[i];
         }
         return total;
+    }
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }

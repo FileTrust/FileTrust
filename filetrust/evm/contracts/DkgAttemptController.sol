@@ -136,7 +136,9 @@ contract DkgAttemptController is ReentrancyGuard {
         DkgAttemptEscrow money = DkgAttemptEscrow(payable(escrow_));
         if (book.coordinator() != address(this) || money.coordinator() != address(this)
             || address(money.staking()) != staking) revert InvalidContext();
-        registry = book; escrow = money;
+        emit RegistryDependencyUpdated(address(registry), address(book));
+        registry = book; emit EscrowDependencyUpdated(address(escrow), address(money));
+        escrow = money;
     }
 
     function participantsFor(bytes32 fileId, uint32 epoch, uint32 version) external view returns (address[] memory) {
@@ -515,4 +517,6 @@ contract DkgAttemptController is ReentrancyGuard {
             members[i] = values[i];
         }
     }
+    event RegistryDependencyUpdated(address indexed previousDependency, address indexed newDependency);
+    event EscrowDependencyUpdated(address indexed previousDependency, address indexed newDependency);
 }

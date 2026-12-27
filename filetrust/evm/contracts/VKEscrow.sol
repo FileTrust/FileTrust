@@ -365,10 +365,20 @@ contract VKEscrow is FileTrustDeprecatable {
 
     // ─── Admin ────────────────────────────────────────────────────────────────
 
+    /// @notice Nominate a successor; nominate the current owner to cancel.
     function transferOwnership(address newOwner) external {
         require(msg.sender == owner, "VKEscrow: only owner");
         require(newOwner != address(0), "VKEscrow: zero owner");
-        owner = newOwner;
+        pendingOwner = newOwner == owner ? address(0) : newOwner;
+        emit OwnershipTransferStarted(owner, pendingOwner);
+    }
+
+    function acceptOwnership() external {
+        require(msg.sender == pendingOwner);
+        address previousOwner = owner;
+        owner = msg.sender;
+        delete pendingOwner;
+        emit OwnershipTransferred(previousOwner, msg.sender);
     }
 
     /// @notice Close this version to new escrow deposits when its successor opens (Phase 2), for
@@ -388,6 +398,7 @@ contract VKEscrow is FileTrustDeprecatable {
         require(msg.sender == owner, "VKEscrow: only owner");
         require(address(fileRegistration) == address(0) && _fileRegistration.code.length != 0,
                 "VKEscrow: bad file registration");
+        _dependencyUpdated(address(fileRegistration), address(IFileRegistrationSC_Escrow(_fileRegistration)));
         fileRegistration = IFileRegistrationSC_Escrow(_fileRegistration);
     }
 
@@ -396,6 +407,7 @@ contract VKEscrow is FileTrustDeprecatable {
         require(disputeContract == address(0) && _disputeContract.code.length != 0
                 && IEscrowBound_VKEscrow(_disputeContract).vkEscrow() == address(this),
                 "VKEscrow: bad dispute contract");
+        _dependencyUpdated(address(disputeContract), address(_disputeContract));
         disputeContract = _disputeContract;
     }
 
@@ -404,6 +416,7 @@ contract VKEscrow is FileTrustDeprecatable {
         require(registrationTimeoutResolver == address(0) && resolver.code.length != 0
                 && IEscrowBound_VKEscrow(resolver).vkEscrow() == address(this),
                 "VKEscrow: bad timeout resolver");
+        _dependencyUpdated(address(registrationTimeoutResolver), address(resolver));
         registrationTimeoutResolver = resolver;
     }
 
@@ -447,6 +460,7 @@ contract VKEscrow is FileTrustDeprecatable {
 
     function setRewardManager(address _rm) external {
         require(msg.sender == owner, "VKEscrow: only owner");
+        _dependencyUpdated(address(rewardManager), address(_rm));
         rewardManager = _rm;
     }
 
@@ -454,6 +468,7 @@ contract VKEscrow is FileTrustDeprecatable {
         require(msg.sender == owner, "VKEscrow: only owner");
         require(address(fileRegistrationForDeletion) == address(0) && _fr.code.length != 0,
                 "VKEscrow: bad file registration");
+        _dependencyUpdated(address(fileRegistrationForDeletion), address(IFileRegistrationSC_DeletionEscrow(_fr)));
         fileRegistrationForDeletion = IFileRegistrationSC_DeletionEscrow(_fr);
     }
 
@@ -1388,5 +1403,15 @@ contract VKEscrow is FileTrustDeprecatable {
         serviceEnd          = rec.serviceEnd;
         confirmWindowOpen   = rec.pendingServiceEnd > 0 &&
                               block.timestamp <= rec.extensionConfirmBy;
+    }
+
+    // Appended: preserve every pre-existing storage slot and field.
+    address public pendingOwner;
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }

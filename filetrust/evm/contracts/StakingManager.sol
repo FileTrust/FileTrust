@@ -147,8 +147,8 @@ contract StakingManager is FileTrustOwnable {
 
     function setTreasury(address _treasury) external onlyOwner {
         _requireTreasury(_treasury);
+        _dependencyUpdated(address(treasury), address(_treasury));
         treasury = _treasury;
-        emit TreasuryUpdated(_treasury);
     }
 
     /// @dev Slashed stake belongs to the protocol, so the treasury is a contract -- a
@@ -163,20 +163,20 @@ contract StakingManager is FileTrustOwnable {
     // protocol version comes with its own StakingManager.
     function setGuardianRegistry(address registry) external onlyOwner {
         require(registry != address(0) && guardianRegistry == address(0), "StakingManager: guardian registry bound once");
+        _dependencyUpdated(address(guardianRegistry), address(registry));
         guardianRegistry = registry;
-        emit GuardianRegistryUpdated(registry);
     }
 
     function setGuardianShareProof(address shareProof) external onlyOwner {
         require(shareProof != address(0) && guardianShareProof == address(0), "StakingManager: share proof bound once");
+        _dependencyUpdated(address(guardianShareProof), address(shareProof));
         guardianShareProof = shareProof;
-        emit GuardianShareProofUpdated(shareProof);
     }
 
     function setVaultKeeperRegistry(address _vkr) external onlyOwner {
         require(_vkr != address(0) && vaultKeeperRegistry == address(0), "StakingManager: VK registry bound once");
+        _dependencyUpdated(address(vaultKeeperRegistry), address(_vkr));
         vaultKeeperRegistry = _vkr;
-        emit VaultKeeperRegistryUpdated(_vkr);
     }
 
     /// @notice Authorize the protocol contracts that may lock and slash stake. Called once,
@@ -210,8 +210,8 @@ contract StakingManager is FileTrustOwnable {
             "StakingManager: invalid escrow"
         );
         dkgAttemptEscrowBound = true;
+        _dependencyUpdated(address(dkgAttemptEscrow), address(escrow));
         dkgAttemptEscrow = escrow;
-        emit DkgAttemptEscrowUpdated(escrow);
     }
 
     /// @notice Stop a compromised escrow from reserving more collateral. What it already
@@ -219,8 +219,8 @@ contract StakingManager is FileTrustOwnable {
     ///         so new DKG attempts need a new deployment after this.
     function revokeDkgAttemptEscrow() external onlyOwner {
         require(dkgAttemptEscrow != address(0), "StakingManager: no escrow");
+        _dependencyUpdated(address(dkgAttemptEscrow), address(address(0)));
         dkgAttemptEscrow = address(0);
-        emit DkgAttemptEscrowUpdated(address(0));
     }
 
     /// @notice Segregate consented DKG collateral from other protocol penalties.
@@ -525,5 +525,10 @@ contract StakingManager is FileTrustOwnable {
 
     function hasMinimumStake(address guardian) public view returns (bool) {
         return stakeOf[guardian] >= minStake;
+    }
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }

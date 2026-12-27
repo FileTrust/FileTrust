@@ -178,9 +178,19 @@ contract VaultKeeperRegistry is FileTrustDeprecatable {
         owner = msg.sender;
     }
 
+    /// @notice Nominate a successor; nominate the current owner to cancel.
     function transferOwnership(address newOwner) external onlyOwner {
         require(newOwner != address(0), "VKRegistry: zero owner");
-        owner = newOwner;
+        pendingOwner = newOwner == owner ? address(0) : newOwner;
+        emit OwnershipTransferStarted(owner, pendingOwner);
+    }
+
+    function acceptOwnership() external {
+        require(msg.sender == pendingOwner);
+        address previousOwner = owner;
+        owner = msg.sender;
+        delete pendingOwner;
+        emit OwnershipTransferred(previousOwner, msg.sender);
     }
 
     /// @notice Close this version's VaultKeeper layer to new business when its successor
@@ -191,24 +201,24 @@ contract VaultKeeperRegistry is FileTrustDeprecatable {
     function deprecate(address successor) external onlyOwner { _deprecate(successor); }
 
     function setReputationManager(address rm) external onlyOwner {
+        _dependencyUpdated(address(reputationManager), address(rm));
         reputationManager = rm;
-        emit ReputationManagerSet(rm);
     }
 
     function setStakingManager(address _sm) external onlyOwner {
         require(_sm != address(0), "VKRegistry: zero stakingManager");
+        _dependencyUpdated(address(stakingManager), address(_sm));
         stakingManager = _sm;
-        emit StakingManagerSet(_sm);
     }
 
     function setRewardManager(address _rm) external onlyOwner {
+        _dependencyUpdated(address(rewardManager), address(_rm));
         rewardManager = _rm;
-        emit RewardManagerSet(_rm);
     }
 
     function setFileRegistrar(address _fr) external onlyOwner {
+        _dependencyUpdated(address(authorizedFileRegistrar), address(_fr));
         authorizedFileRegistrar = _fr;
-        emit FileRegistrarSet(_fr);
     }
 
     /// @notice Called by FileRegistrationSC on each registerFileStorage to extend
@@ -651,5 +661,15 @@ contract VaultKeeperRegistry is FileTrustDeprecatable {
         } catch {
             return type(uint256).max;
         }
+    }
+
+    // Appended: preserve every pre-existing storage slot and field.
+    address public pendingOwner;
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }
