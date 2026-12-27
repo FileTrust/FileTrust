@@ -354,49 +354,49 @@ contract TElGv2 {
 
     function setCoordinator(address coordinatorAddress) external onlyAclOwner {
         if (coordinatorAddress == address(0)) revert TElGv2_Error();
+        _dependencyUpdated(address(coordinator), address(IZkDkgCoordinatorV2_TElGv2(coordinatorAddress)));
         coordinator = IZkDkgCoordinatorV2_TElGv2(coordinatorAddress);
-        emit CoordinatorSet(coordinatorAddress);
     }
 
     function setDisputeManager(address manager) external onlyAclOwner {
         if (manager == address(0)) revert TElGv2_Error();
+        _dependencyUpdated(address(disputeManager), address(IZkDkgDisputeManager_TElGv2(manager)));
         disputeManager = IZkDkgDisputeManager_TElGv2(manager);
-        emit DisputeManagerSet(manager);
     }
 
     function setReputationManager(address manager) external onlyAclOwner {
         if (manager == address(0)) revert TElGv2_Error();
+        _dependencyUpdated(address(reputationManager), address(manager));
         reputationManager = manager;
-        emit ReputationManagerSet(manager);
     }
 
     function setRewardManager(address manager) external onlyAclOwner {
         if (manager == address(0)) revert TElGv2_Error();
+        _dependencyUpdated(address(rewardManager), address(manager));
         rewardManager = manager;
-        emit RewardManagerSet(manager);
     }
 
     function setGuardianWorkReward(address reward) external onlyAclOwner {
+        _dependencyUpdated(address(guardianWorkReward), address(reward));
         guardianWorkReward = reward;
-        emit GuardianWorkRewardSet(reward);
     }
 
     /// @notice Bound once (Phase 2, D8): keys are replaced through the FileTrustVerifierRouter
     ///         this names, with a bounded transition window.
     function setV2PrePartialVerifier(address verifier) external onlyAclOwner {
         if (verifier == address(0) || v2PrePartialVerifier != address(0)) revert TElGv2_Error();
+        _dependencyUpdated(address(v2PrePartialVerifier), address(verifier));
         v2PrePartialVerifier = verifier;
-        emit V2PrePartialVerifierSet(verifier);
     }
 
     function setStakingManager(address manager) external onlyAclOwner {
+        _dependencyUpdated(address(stakingManager), address(manager));
         stakingManager = manager;
-        emit StakingManagerSet(manager);
     }
 
     function setGuardianShareProof(address _guardianShareProof) external onlyAclOwner {
+        _dependencyUpdated(address(guardianShareProof), address(_guardianShareProof));
         guardianShareProof = _guardianShareProof;
-        emit GuardianShareProofSet(_guardianShareProof);
     }
 
     function setMaxInactivitySeconds(uint256 _maxInactivitySeconds) external onlyAclOwner {
@@ -1124,5 +1124,10 @@ contract TElGv2 {
         if (registry != address(0)) {
             require(IGuardianRegistry_TElGv2(registry).isActiveGuardian(guardian), "TElGv2: guardian not eligible");
         }
+    }
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }

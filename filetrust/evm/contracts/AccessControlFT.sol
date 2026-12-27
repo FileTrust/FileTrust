@@ -164,6 +164,7 @@ contract AccessControlFT is FileTrustOwnable, FileTrustDeprecatable {
         if (guardianPolicyIndex != address(0)
             || IGuardianPolicyIndexACL(index).acl() != address(this)
             || IGuardianPolicyIndexACL(index).registrationCount() != 0) revert GuardianHistoryBinding();
+        _dependencyUpdated(address(guardianPolicyIndex), address(index));
         guardianPolicyIndex = index;
     }
 
@@ -231,13 +232,13 @@ contract AccessControlFT is FileTrustOwnable, FileTrustDeprecatable {
     // ---------------------------------------------------------------------
 
     function setDkg(address _dkg) external onlyOwner {
+        _dependencyUpdated(address(dkg), address(_dkg));
         dkg = _dkg;
-        emit DkgSet(_dkg);
     }
 
     function setDkgV2(address _dkgV2) external onlyOwner {
+        _dependencyUpdated(address(dkgV2), address(_dkgV2));
         dkgV2 = _dkgV2;
-        emit DkgV2Set(_dkgV2);
     }
 
     modifier onlyDkg() {
@@ -250,13 +251,13 @@ contract AccessControlFT is FileTrustOwnable, FileTrustDeprecatable {
     // ---------------------------------------------------------------------
 
     function setTelg(address _telg) external onlyOwner {
+        _dependencyUpdated(address(telg), address(_telg));
         telg = _telg;
-        emit TelgSet(_telg);
     }
 
     function setTelgV2(address _telgV2) external onlyOwner {
+        _dependencyUpdated(address(telgV2), address(_telgV2));
         telgV2 = _telgV2;
-        emit TelgV2Set(_telgV2);
     }
 
     modifier onlyTelg() {
@@ -274,13 +275,13 @@ contract AccessControlFT is FileTrustOwnable, FileTrustDeprecatable {
     function deprecate(address successor) external onlyOwner { _deprecate(successor); }
 
     function setGuardianRegistry(address _guardianRegistry) external onlyOwner {
+        _dependencyUpdated(address(guardianRegistry), address(_guardianRegistry));
         guardianRegistry = _guardianRegistry;
-        emit GuardianRegistrySet(_guardianRegistry);
     }
 
     function setRewardManager(address _rewardManager) external onlyOwner {
+        _dependencyUpdated(address(rewardManager), address(_rewardManager));
         rewardManager = _rewardManager;
-        emit RewardManagerSet(_rewardManager);
     }
 
     // ---------------------------------------------------------------------
@@ -1061,4 +1062,9 @@ contract AccessControlFT is FileTrustOwnable, FileTrustDeprecatable {
         return (gasWei + incentiveWei,gasWei,incentiveWei,overhead,reimbursable,units,specific,c.pricing.rate);
     }
 
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
+    }
 }

@@ -361,39 +361,50 @@ contract CapacityProofSC {
         // the code-length check.
         require(ICapacityCampaign_CP(coordinator).capacityProof() == address(this),
                 "CP: coordinator not reciprocal");
+        _dependencyUpdated(address(campaignCoordinator), address(coordinator));
         campaignCoordinator = coordinator;
     }
 
+    /// @notice Nominate a successor; nominate the current owner to cancel.
     function transferOwnership(address newOwner) external onlyOwner {
         require(newOwner != address(0), "CP: zero owner");
-        owner = newOwner;
+        pendingOwner = newOwner == owner ? address(0) : newOwner;
+        emit OwnershipTransferStarted(owner, pendingOwner);
+    }
+
+    function acceptOwnership() external {
+        require(msg.sender == pendingOwner);
+        address previousOwner = owner;
+        owner = msg.sender;
+        delete pendingOwner;
+        emit OwnershipTransferred(previousOwner, msg.sender);
     }
 
     function setVaultKeeperRegistry(address registry) external onlyOwner {
         require(registry != address(0), "CP: zero registry");
+        _dependencyUpdated(address(vaultKeeperRegistry), address(registry));
         vaultKeeperRegistry = registry;
-        emit VaultKeeperRegistrySet(registry);
     }
 
     function setStorageProof(address storageProof_) external onlyOwner {
         require(storageProof_ != address(0), "CP: zero storage proof");
         require(storageProof == address(0), "CP: storage proof already set");
+        _dependencyUpdated(address(storageProof), address(storageProof_));
         storageProof = storageProof_;
-        emit StorageProofSet(storageProof_);
     }
 
     function setFileRegistration(address fileRegistration_) external onlyOwner {
         require(fileRegistration_ != address(0), "CP: zero file registration");
         require(fileRegistration == address(0), "CP: file reg already set");
+        _dependencyUpdated(address(fileRegistration), address(fileRegistration_));
         fileRegistration = fileRegistration_;
-        emit FileRegistrationSet(fileRegistration_);
     }
 
     function setPartitionSnapshotProof(address snapshotProof_) external onlyOwner {
         require(snapshotProof_ != address(0), "CP: zero snapshot proof");
         require(partitionSnapshotProof == address(0), "CP: snapshot proof already set");
+        _dependencyUpdated(address(partitionSnapshotProof), address(snapshotProof_));
         partitionSnapshotProof = snapshotProof_;
-        emit PartitionSnapshotProofSet(snapshotProof_);
     }
 
     function setMaxProofAgeSeconds(uint64 seconds_) external onlyOwner {
@@ -1312,5 +1323,15 @@ contract CapacityProofSC {
         registeredDataUsedBytes[vk] = totals[1];
         provedCapacityFreeBytes[vk] = totals[2];
         provedDataUsedBytes[vk] = totals[3];
+    }
+
+    // Appended: preserve every pre-existing storage slot and field.
+    address public pendingOwner;
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }

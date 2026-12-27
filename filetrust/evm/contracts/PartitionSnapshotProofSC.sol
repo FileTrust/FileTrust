@@ -298,15 +298,25 @@ contract PartitionSnapshotProofSC {
         if (verifier_ != address(0)) partitionVerifier = IStorageProofVerifier(verifier_);
     }
 
+    /// @notice Nominate a successor; nominate the current owner to cancel.
     function transferOwnership(address newOwner) external onlyOwner {
         require(newOwner != address(0), "SnapshotProof: zero owner");
-        owner = newOwner;
+        pendingOwner = newOwner == owner ? address(0) : newOwner;
+        emit OwnershipTransferStarted(owner, pendingOwner);
+    }
+
+    function acceptOwnership() external {
+        require(msg.sender == pendingOwner);
+        address previousOwner = owner;
+        owner = msg.sender;
+        delete pendingOwner;
+        emit OwnershipTransferred(previousOwner, msg.sender);
     }
 
     function setVaultKeeperRegistry(address registry) external onlyOwner {
         require(registry != address(0), "SnapshotProof: zero registry");
+        _dependencyUpdated(address(vaultKeeperRegistry), address(IVaultKeeperRegistry_PS(registry)));
         vaultKeeperRegistry = IVaultKeeperRegistry_PS(registry);
-        emit VaultKeeperRegistrySet(registry);
     }
 
     /// @notice Bound once (Phase 2, D8): keys are replaced through the FileTrustVerifierRouter
@@ -314,15 +324,15 @@ contract PartitionSnapshotProofSC {
     function setPartitionVerifier(address verifier_) external onlyOwner {
         require(verifier_ != address(0), "SnapshotProof: zero verifier");
         require(address(partitionVerifier) == address(0), "SnapshotProof: verifier bound");
+        _dependencyUpdated(address(partitionVerifier), address(IStorageProofVerifier(verifier_)));
         partitionVerifier = IStorageProofVerifier(verifier_);
-        emit PartitionVerifierSet(verifier_);
     }
 
     function setCapacityProof(address capacityProof_) external onlyOwner {
         require(capacityProof_ != address(0), "SnapshotProof: zero capacity proof");
         require(address(capacityProof) == address(0), "SnapshotProof: capacity proof already set");
+        _dependencyUpdated(address(capacityProof), address(ICapacityProofSnapshotSink_PS(capacityProof_)));
         capacityProof = ICapacityProofSnapshotSink_PS(capacityProof_);
-        emit CapacityProofSet(capacityProof_);
     }
 
     /// @notice One-time wiring of the incremental-batch membership authority and the frozen
@@ -335,9 +345,10 @@ contract PartitionSnapshotProofSC {
                 "SnapshotProof: bad incremental batch");
         require(certificationHasher_ != address(0) && certificationHasher_.code.length > 0,
                 "SnapshotProof: bad certification hasher");
+        emit IncrementalBatchDependencyUpdated(address(incrementalBatch), address(incrementalBatch_));
         incrementalBatch = incrementalBatch_;
+        emit CertificationHasherDependencyUpdated(address(certificationHasher), address(certificationHasher_));
         certificationHasher = certificationHasher_;
-        emit IncrementalBatchSet(incrementalBatch_, certificationHasher_);
     }
 
     function setDeletionRelease(address deletionRelease_) external onlyOwner {
@@ -348,8 +359,8 @@ contract PartitionSnapshotProofSC {
             IDeletionRelease_PS(deletionRelease_).snapshotProof() == address(this),
             "SnapshotProof: deletion release not reciprocal"
         );
+        _dependencyUpdated(address(deletionRelease), address(deletionRelease_));
         deletionRelease = deletionRelease_;
-        emit DeletionReleaseSet(deletionRelease_);
     }
 
     /// @notice Safely abandon this VK's stuck incremental batch and release its campaign lock.
@@ -1051,5 +1062,17 @@ contract PartitionSnapshotProofSC {
         uint256 raw = uint256(value);
         hi = raw >> 128;
         lo = raw & ((uint256(1) << 128) - 1);
+    }
+
+    // Appended: preserve every pre-existing storage slot and field.
+    address public pendingOwner;
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    event IncrementalBatchDependencyUpdated(address indexed previousDependency, address indexed newDependency);
+    event CertificationHasherDependencyUpdated(address indexed previousDependency, address indexed newDependency);
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }

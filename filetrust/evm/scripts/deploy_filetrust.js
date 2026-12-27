@@ -2067,7 +2067,7 @@ async function main() {
     if (address) governedContracts.push([label, await ethers.getContractAt("FileTrustVerifierRouter", address)]);
   }
 
-  // The OpenZeppelin-owned contracts only name the timelock as pending owner here: the
+  // All governed contracts only name the timelock as pending owner here: the
   // timelock takes them over by executing one acceptOwnership batch after its delay. In
   // the local profile the deployer is the proposer and schedules that batch now; on
   // mainnet the proposer multisig schedules it from governance_handover.json. Until the

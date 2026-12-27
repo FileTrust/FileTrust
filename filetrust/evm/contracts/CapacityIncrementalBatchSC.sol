@@ -254,6 +254,7 @@ contract CapacityIncrementalBatchSC {
         if (msg.sender != owner) revert NotOwner();
         require(vaultKeeperRegistry == address(0), "IB: registry already set");
         require(registry != address(0) && registry.code.length > 0, "IB: bad registry");
+        _dependencyUpdated(address(vaultKeeperRegistry), address(registry));
         vaultKeeperRegistry = registry;
     }
 
@@ -265,8 +266,8 @@ contract CapacityIncrementalBatchSC {
         if (ISnapshotProofBinding_IB(snapshotProof_).incrementalBatch() != address(this)) {
             revert ReciprocalWiringMismatch();
         }
+        _dependencyUpdated(address(snapshotProof), address(snapshotProof_));
         snapshotProof = snapshotProof_;
-        emit SnapshotProofBound(snapshotProof_);
     }
 
     modifier onlySnapshotProof() {
@@ -551,5 +552,10 @@ contract CapacityIncrementalBatchSC {
 
     function selectedMemberCount(uint64 batchId) external view returns (uint256) {
         return batchMemberKeys[batchId].length;
+    }
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }

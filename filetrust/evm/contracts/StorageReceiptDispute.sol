@@ -431,10 +431,6 @@ contract StorageReceiptDispute {
         uint256 compensation
     );
 
-    event StakingManagerSet(address indexed sm);
-    event ReputationManagerSet(address indexed rm);
-    event VKRegistrySet(address indexed vkr);
-    event FileRegistrationSet(address indexed fileRegistration);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     // ─── Deletion-dispute events ──────────────────────────────────────────────
@@ -503,35 +499,45 @@ contract StorageReceiptDispute {
     }
 
     // ─── Admin ────────────────────────────────────────────────────────────────
+    /// @notice Nominate a successor; nominate the current owner to cancel.
     function transferOwnership(address newOwner) external onlyOwner {
         if (newOwner == address(0)) revert ZeroAddress();
-        emit OwnershipTransferred(owner, newOwner);
-        owner = newOwner;
+        _pendingOwner = newOwner == owner ? 0 : uint160(newOwner);
+        emit OwnershipTransferStarted(owner, pendingOwner());
+    }
+
+    function acceptOwnership() external {
+        if (msg.sender != pendingOwner()) revert Unauthorized();
+        address previousOwner = owner;
+        owner = msg.sender;
+        delete _pendingOwner;
+        emit OwnershipTransferred(previousOwner, msg.sender);
     }
 
     function setStakingManager(address sm) external onlyOwner {
+        _dependencyUpdated(address(stakingManager), sm);
         stakingManager = IStakingManager_W6(sm);
-        emit StakingManagerSet(sm);
     }
 
     function setReputationManager(address rm) external onlyOwner {
+        _dependencyUpdated(address(reputationManager), rm);
         reputationManager = IReputationManager_W6(rm);
-        emit ReputationManagerSet(rm);
     }
 
     function setVKRegistry(address vkr) external onlyOwner {
+        _dependencyUpdated(address(vkRegistry), vkr);
         vkRegistry = IVaultKeeperRegistry_W6(vkr);
-        emit VKRegistrySet(vkr);
     }
 
     /// @notice Set the FileRegistrationSC address for W7 migration-aware and deletion dispute resolution.
     function setFileRegistration(address fr) external onlyOwner {
+        _dependencyUpdated(address(fileRegistration), fr);
         fileRegistration = IFileRegistrationSC_Deletions(fr);
-        emit FileRegistrationSet(fr);
     }
 
     /// @notice Set the VKEscrow address for automatic escrow refund on successful dispute.
     function setVKEscrow(address _vkEscrow) external onlyOwner {
+        _dependencyUpdated(address(vkEscrow), _vkEscrow);
         vkEscrow = IVKEscrow_Dispute(_vkEscrow);
     }
 
@@ -1402,7 +1408,8 @@ contract StorageReceiptDispute {
     function _startEnforcement(bytes32 id, address vk, uint256 bps, uint32 points,
                                uint8 level, address recipient, uint256 registryBudget)
         private returns (Enforcement storage r) {
-        if (_enforcing || _enforcement[id].vk != address(0)) revert DuplicateDispute();
+        r = _enforcement[id];
+        if (_enforcing || r.vk != address(0)) revert DuplicateDispute();
         // A nonfatal callback must not let estimateGas select a cheap, silently
         // underfunded execution. Reserve all applicable call budgets and bounded
         // storage/event bookkeeping; unused supplied gas is not consumed.
@@ -1411,7 +1418,6 @@ contract StorageReceiptDispute {
         if (address(reputationManager) != address(0)) required += REPUTATION_GAS;
         if (gasleft() < required) revert InsufficientEnforcementGas();
         _enforcing = true;
-        r = _enforcement[id];
         r.vk = vk;
         r.registry = vkRegistry;
         r.staking = stakingManager;
@@ -1451,11 +1457,11 @@ contract StorageReceiptDispute {
     }
 
     function _state(Enforcement storage r, uint8 action) private view returns (EnforcementState) {
-        return EnforcementState(uint8(r.states >> (4 * action)) & 15);
+        return EnforcementState(uint8(r.states >> (uint256(action) << 2)) & 15);
     }
 
     function _setState(Enforcement storage r, uint8 action, EnforcementState value) private {
-        uint32 shift = uint32(action) * 4;
+        uint32 shift = uint32(action) << 2;
         r.states = (r.states & ~(uint32(15) << shift)) | (uint32(value) << shift);
     }
 
@@ -1530,15 +1536,14 @@ contract StorageReceiptDispute {
     function retryEnforcement(bytes32 id) external returns (uint32) {
         Enforcement storage r = _enforcement[id];
         if (_enforcing || r.vk == address(0)) revert InvalidParameters();
-        uint256 budget;
-        for (uint8 action = 3; action < 5; ++action) {
-            if (_state(r, action) == EnforcementState.Pending) budget += RESTRICTION_GAS;
-        }
+        bool suspensionPending = _state(r, 3) == EnforcementState.Pending;
+        bool deactivationPending = _state(r, 4) == EnforcementState.Pending;
+        uint256 budget = (suspensionPending ? RESTRICTION_GAS : 0)
+            + (deactivationPending ? RESTRICTION_GAS : 0);
         if (budget != 0 && gasleft() < budget + 80000) revert InsufficientEnforcementGas();
         _enforcing = true;
-        for (uint8 action = 3; action < 5; ++action) {
-            if (_state(r, action) == EnforcementState.Pending) _attemptRestriction(id, action);
-        }
+        if (suspensionPending) _attemptRestriction(id, 3);
+        if (deactivationPending) _attemptRestriction(id, 4);
         _finishEnforcement(id, r);
         return r.states;
     }
@@ -1552,4 +1557,19 @@ contract StorageReceiptDispute {
         Enforcement storage r = _enforcement[id];
         return (r.vk != address(0), r.states, r.context, r.directAmount, r.compensationAmount, r.points, r.until);
     }
+
+    // Retained solely to decode historical generations; new setters emit DependencyUpdated.
+    event StakingManagerSet(address indexed sm);
+    event ReputationManagerSet(address indexed rm);
+    event VKRegistrySet(address indexed vkr);
+    event FileRegistrationSet(address indexed fileRegistration);
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
+    }
+
+    // Appended: preserve every pre-existing storage slot and field.
+    uint256 private _pendingOwner;
+    function pendingOwner() public view returns (address) { return address(uint160(_pendingOwner)); }
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
 }

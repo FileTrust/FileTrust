@@ -172,6 +172,8 @@ interface IDeletionRelease_FR {
 ///   Any eviction that skips step 1 — or where step 1 is called after the sector is
 ///   already gone — is detected by StorageReceiptDispute as an invalid eviction.
 contract FileRegistrationSC is FileTrustDeprecatable {
+    error AdministrativeError(uint8 reason);
+
 
     // ─── Structs ─────────────────────────────────────────────────────────────
 
@@ -354,12 +356,20 @@ contract FileRegistrationSC is FileTrustDeprecatable {
         owner = msg.sender;
     }
 
+    /// @notice Nominate a successor; nominate the current owner to cancel.
     function transferOwnership(address newOwner) external {
-        require(msg.sender == owner, "FileReg: only owner");
-        require(newOwner != address(0), "FileReg: zero owner");
+        if (!(msg.sender == owner)) revert AdministrativeError(1);
+        if (!(newOwner != address(0))) revert AdministrativeError(2);
+        pendingOwner = newOwner == owner ? address(0) : newOwner;
+        emit OwnershipTransferStarted(owner, pendingOwner);
+    }
+
+    function acceptOwnership() external {
+        require(msg.sender == pendingOwner);
         address previousOwner = owner;
-        owner = newOwner;
-        emit OwnershipTransferred(previousOwner, newOwner);
+        owner = msg.sender;
+        delete pendingOwner;
+        emit OwnershipTransferred(previousOwner, msg.sender);
     }
 
     /// @notice Close this version to new registrations without a capacity reservation when its successor opens (Phase 2), for
@@ -367,48 +377,47 @@ contract FileRegistrationSC is FileTrustDeprecatable {
     ///         that consumes a quote reserved before deprecation, and every existing record's
     ///         extensions, migrations and deletions, keep working.
     function deprecate(address successor) external {
-        require(msg.sender == owner, "FileReg: only owner");
+        if (!(msg.sender == owner)) revert AdministrativeError(1);
         _deprecate(successor);
     }
 
     function setVaultKeeperRegistry(address _vkr) external {
-        require(msg.sender == owner, "FileReg: only owner");
+        if (!(msg.sender == owner)) revert AdministrativeError(1);
+        _dependencyUpdated(address(vaultKeeperRegistry), address(_vkr));
         vaultKeeperRegistry = _vkr;
     }
 
     function setRegistrationTimeoutResolver(address resolver) external {
-        require(msg.sender == owner, "FileReg: only owner");
-        require(resolver != address(0), "FileReg: zero timeout resolver");
+        if (!(msg.sender == owner)) revert AdministrativeError(1);
+        if (!(resolver != address(0))) revert AdministrativeError(3);
+        _dependencyUpdated(address(registrationTimeoutResolver), address(resolver));
         registrationTimeoutResolver = resolver;
     }
 
     function setCapacityProof(address capacityProof_) external {
-        require(msg.sender == owner, "FileReg: only owner");
-        require(capacityProof_ != address(0), "FileReg: zero capacity proof");
-        require(capacityProof == address(0), "FileReg: capacity proof already set");
+        if (!(msg.sender == owner)) revert AdministrativeError(1);
+        if (!(capacityProof_ != address(0))) revert AdministrativeError(4);
+        if (!(capacityProof == address(0))) revert AdministrativeError(5);
+        _dependencyUpdated(address(capacityProof), address(capacityProof_));
         capacityProof = capacityProof_;
-        emit CapacityProofSet(capacityProof_);
     }
 
     function setPartitionSnapshotProof(address snapshotProof_) external {
-        require(msg.sender == owner, "FileReg: only owner");
-        require(snapshotProof_ != address(0), "FileReg: zero snapshot proof");
-        require(partitionSnapshotProof == address(0), "FileReg: snapshot proof already set");
+        if (!(msg.sender == owner)) revert AdministrativeError(1);
+        if (!(snapshotProof_ != address(0))) revert AdministrativeError(6);
+        if (!(partitionSnapshotProof == address(0))) revert AdministrativeError(7);
+        _dependencyUpdated(address(partitionSnapshotProof), address(snapshotProof_));
         partitionSnapshotProof = snapshotProof_;
-        emit PartitionSnapshotProofSet(snapshotProof_);
     }
 
     function setDeletionRelease(address deletionRelease_) external {
-        require(msg.sender == owner, "FileReg: only owner");
-        require(deletionRelease_ != address(0), "FileReg: zero deletion release");
-        require(deletionRelease_.code.length > 0, "FileReg: deletion release no code");
-        require(deletionRelease == address(0), "FileReg: deletion release already set");
-        require(
-            IDeletionRelease_FR(deletionRelease_).fileRegistration() == address(this),
-            "FileReg: deletion release not reciprocal"
-        );
+        if (!(msg.sender == owner)) revert AdministrativeError(1);
+        if (!(deletionRelease_ != address(0))) revert AdministrativeError(8);
+        if (!(deletionRelease_.code.length > 0)) revert AdministrativeError(9);
+        if (!(deletionRelease == address(0))) revert AdministrativeError(10);
+        if (!(IDeletionRelease_FR(deletionRelease_).fileRegistration() == address(this))) revert AdministrativeError(11);
+        _dependencyUpdated(address(deletionRelease), address(deletionRelease_));
         deletionRelease = deletionRelease_;
-        emit DeletionReleaseSet(deletionRelease_);
     }
 
     // ─── VK registration ─────────────────────────────────────────────────────
@@ -977,7 +986,7 @@ contract FileRegistrationSC is FileTrustDeprecatable {
 
     /// @notice Update the global grace period given to VKs after declaring deletion.
     function setDeletionGraceSeconds(uint64 newGrace) external {
-        require(msg.sender == owner, "FileReg: only owner");
+        if (!(msg.sender == owner)) revert AdministrativeError(1);
         require(newGrace >= 1 hours, "FileReg: grace too short");
         emit DeletionGraceSecondsUpdated(deletionGraceSeconds, newGrace);
         deletionGraceSeconds = newGrace;
@@ -1381,5 +1390,14 @@ contract FileRegistrationSC is FileTrustDeprecatable {
         }
 
         return true;
+    }
+
+    // Appended: preserve every pre-existing storage slot and field.
+    address public pendingOwner;
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }

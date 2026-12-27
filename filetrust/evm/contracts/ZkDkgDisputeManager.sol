@@ -253,32 +253,32 @@ contract ZkDkgDisputeManager {
 
     function setDkg(address dkgAddress) external onlyAclOwner {
         if (dkgAddress == address(0)) revert ZkDkgDispute_Error();
+        _dependencyUpdated(address(dkg), address(IDKG_ZkDkg(dkgAddress)));
         dkg = IDKG_ZkDkg(dkgAddress);
-        emit DkgContractSet(dkgAddress);
     }
 
     function setReputationManager(address manager) external onlyAclOwner {
         if (manager == address(0)) revert ZkDkgDispute_Error();
+        _dependencyUpdated(address(reputationManager), address(manager));
         reputationManager = manager;
-        emit ReputationManagerSet(manager);
     }
 
     function setRewardManager(address manager) external onlyAclOwner {
         if (manager == address(0)) revert ZkDkgDispute_Error();
+        _dependencyUpdated(address(rewardManager), address(manager));
         rewardManager = manager;
-        emit RewardManagerSet(manager);
     }
 
     function setZkDkgShareVerifier(address verifier) external onlyAclOwner {
         if (verifier == address(0)) revert ZkDkgDispute_Error();
+        _dependencyUpdated(address(zkDkgShareVerifier), address(verifier));
         zkDkgShareVerifier = verifier;
-        emit ZkDkgShareVerifierSet(verifier);
     }
 
     function setZkDkgShareVerifierForParticipantCount(uint8 participantCount, address verifier) external onlyAclOwner {
         if (participantCount == 0 || verifier == address(0)) revert ZkDkgDispute_Error();
+        emit ProfileVerifierUpdated(participantCount, 0, zkDkgShareVerifierByParticipantCount[participantCount], verifier);
         zkDkgShareVerifierByParticipantCount[participantCount] = verifier;
-        emit ZkDkgShareVerifierForParticipantCountSet(participantCount, verifier);
     }
 
     function setZkDkgShareVerifierForCommittee(
@@ -289,20 +289,20 @@ contract ZkDkgDisputeManager {
         if (participantCount == 0 || threshold == 0 || threshold > participantCount || verifier == address(0)) {
             revert ZkDkgDispute_Error();
         }
+        emit ProfileVerifierUpdated(participantCount, threshold, zkDkgShareVerifierByCommittee[participantCount][threshold], verifier);
         zkDkgShareVerifierByCommittee[participantCount][threshold] = verifier;
-        emit ZkDkgShareVerifierForCommitteeSet(participantCount, threshold, verifier);
     }
 
     function setZkDkgCoordinatorV2(address coordinator) external onlyAclOwner {
         if (coordinator == address(0)) revert ZkDkgDispute_Error();
+        _dependencyUpdated(address(zkDkgCoordinatorV2), address(coordinator));
         zkDkgCoordinatorV2 = coordinator;
-        emit ZkDkgCoordinatorV2Set(coordinator);
     }
 
     function setStakingManager(address manager) external onlyAclOwner {
         if (manager == address(0)) revert ZkDkgDispute_Error();
+        _dependencyUpdated(address(stakingManager), address(manager));
         stakingManager = manager;
-        emit StakingManagerSet(manager);
     }
 
     function setZkDkgDisputePeriod(uint64 period) external onlyAclOwner {
@@ -859,4 +859,12 @@ contract ZkDkgDisputeManager {
         require(msg.sender == acl.owner(), "ZKDKG: not ACL owner");
         _;
     }
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
+    }
+    /// @notice Threshold zero identifies the participant-count-only fallback profile.
+    event ProfileVerifierUpdated(uint8 indexed participantCount, uint8 indexed threshold,
+        address previousVerifier, address indexed newVerifier);
 }

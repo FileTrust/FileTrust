@@ -2,7 +2,7 @@
 //
 // Completes the hand-over of the protocol contracts to the FileTrust timelock.
 //
-// deploy_filetrust.js transfers the OpenZeppelin-owned contracts in two steps: it names
+// deploy_filetrust.js nominates ownership for every governed contract in two steps: it names
 // the timelock as their pending owner and writes the one acceptOwnership batch the
 // timelock must run to reports/deployment/governance_handover.json. In the local profile
 // the deployer proposes and has already scheduled it; on mainnet the proposer multisig

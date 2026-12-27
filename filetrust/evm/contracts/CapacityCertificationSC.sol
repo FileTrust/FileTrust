@@ -228,8 +228,8 @@ contract CapacityCertificationSC {
         if (ICapacityProofBinding_CC(capacityProof).certificationContract() != address(this)) {
             revert ReciprocalWiringMismatch();
         }
+        _dependencyUpdated(address(capacityProofSC), address(capacityProof));
         capacityProofSC = capacityProof;
-        emit CapacityProofBound(capacityProof);
     }
 
     /// @notice One-time binding of the RewardManager that pays for proven space.
@@ -237,8 +237,8 @@ contract CapacityCertificationSC {
         if (msg.sender != owner) revert NotOwner();
         if (rewardManager != address(0)) revert AlreadyBound();
         if (rewardManager_ == address(0) || rewardManager_.code.length == 0) revert InvalidAuthority();
+        _dependencyUpdated(address(rewardManager), address(rewardManager_));
         rewardManager = rewardManager_;
-        emit RewardManagerBound(rewardManager_);
     }
 
     modifier onlyCapacityProof() {
@@ -640,5 +640,10 @@ contract CapacityCertificationSC {
         PartitionCertification storage record = partitionCertifications[partitionKey];
         return record.certifiedExpirySlot > _currentSlot()
             && record.certifiedIdentityHash == identityHash;
+    }
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }

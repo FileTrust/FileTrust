@@ -61,6 +61,8 @@ interface IRewardManager_DataVault {
 }
 
 contract DataVault is FileTrustDeprecatable {
+    error AdministrativeError(uint8 reason);
+
     error StalePrePreparation();
     uint16 public constant META_PIECE_INDEX = type(uint16).max;
 
@@ -268,15 +270,23 @@ contract DataVault is FileTrustDeprecatable {
     }
 
     modifier onlyOwner() {
-        require(msg.sender == owner, "DV: not owner");
+        if (!(msg.sender == owner)) revert AdministrativeError(1);
         _;
     }
 
+    /// @notice Nominate a successor; nominate the current owner to cancel.
     function transferOwnership(address newOwner) external onlyOwner {
-        require(newOwner != address(0), "DV: zero owner");
+        if (!(newOwner != address(0))) revert AdministrativeError(2);
+        pendingOwner = newOwner == owner ? address(0) : newOwner;
+        emit OwnershipTransferStarted(owner, pendingOwner);
+    }
+
+    function acceptOwnership() external {
+        require(msg.sender == pendingOwner);
         address previousOwner = owner;
-        owner = newOwner;
-        emit OwnershipTransferred(previousOwner, newOwner);
+        owner = msg.sender;
+        delete pendingOwner;
+        emit OwnershipTransferred(previousOwner, msg.sender);
     }
 
     /// @notice Close this version to new data batches when its successor opens (Phase 2), for
@@ -290,32 +300,31 @@ contract DataVault is FileTrustDeprecatable {
     }
 
     function setTelg(address _telg) external onlyOwner {
-        require(_telg != address(0), "DV: zero TElG");
+        if (!(_telg != address(0))) revert AdministrativeError(3);
+        _dependencyUpdated(address(telg), address(_telg));
         telg = _telg;
-        emit TelgSet(_telg);
     }
 
     /// @notice Bind the RewardManager that requesters' access escrow is forwarded to,
     ///         once. It must name this DataVault as its own, so the money can only land
     ///         where its refunds are paid back to the requester this vault recorded.
     function setRewardManager(address _rewardManager) external onlyOwner {
-        require(rewardManager == address(0) && _rewardManager.code.length != 0
-                && IRewardManager_DataVault(_rewardManager).dataVault() == address(this),
-                "DV: bad RewardManager");
+        if (!(rewardManager == address(0) && _rewardManager.code.length != 0
+                && IRewardManager_DataVault(_rewardManager).dataVault() == address(this))) revert AdministrativeError(4);
+        _dependencyUpdated(address(rewardManager), address(_rewardManager));
         rewardManager = _rewardManager;
-        emit RewardManagerSet(_rewardManager);
     }
 
     function setDkg(address _dkg) external onlyOwner {
-        require(_dkg != address(0), "DV: zero DKG");
+        if (!(_dkg != address(0))) revert AdministrativeError(5);
+        _dependencyUpdated(address(dkg), address(IDKG_DataVault(_dkg)));
         dkg = IDKG_DataVault(_dkg);
-        emit DkgSet(_dkg);
     }
 
     function setDkgV2(address _dkgV2) external onlyOwner {
-        require(_dkgV2 != address(0), "DV: zero DKGv2");
+        if (!(_dkgV2 != address(0))) revert AdministrativeError(6);
+        _dependencyUpdated(address(dkgV2), address(IDKG_DataVault(_dkgV2)));
         dkgV2 = IDKG_DataVault(_dkgV2);
-        emit DkgV2Set(_dkgV2);
     }
 
     function _activeShareVersion(bytes32 fileId, uint32 keyEpoch) internal view returns (uint32) {
@@ -1312,5 +1321,14 @@ contract DataVault is FileTrustDeprecatable {
             C1yPrime[i] = r.C1yPrime;
             C2Prime[i] = r.C2Prime;
         }
+    }
+
+    // Appended: preserve every pre-existing storage slot and field.
+    address public pendingOwner;
+    event OwnershipTransferStarted(address indexed previousOwner, address indexed newOwner);
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }

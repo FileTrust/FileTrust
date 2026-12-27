@@ -1,11 +1,10 @@
 // Handing the deployed protocol contracts to the FileTrust timelock.
 //
-// The OpenZeppelin-owned contracts change owner in two steps (Ownable2Step): a transfer
+// Both OpenZeppelin-owned and custom-owned contracts change owner in two steps: a transfer
 // only names the timelock as the pending owner, and the timelock completes it by running
 // acceptOwnership as one of its own operations -- proposed, delayed, then executed by
-// anyone. Until then the deployer still owns those contracts. The custom-owned contracts
-// change owner in one step. Both kinds are verified here, so a deployment can never
-// believe a hand-over happened that did not.
+// anyone. Until then the deployer still owns those contracts. Reject legacy one-step
+// targets before sending a transaction; historical deployments use their own manifests.
 
 export const HANDOVER_SALT_LABEL='filetrust-governance-handover-v1';
 
@@ -15,19 +14,24 @@ export function isTwoStep(contract) {
 
 const same=(a,b)=>a.toLowerCase()===b.toLowerCase();
 
-/// Transfers each [label, contract] to the timelock. Returns the two-step ones, which
-/// still wait for the timelock to accept.
+/// Nominate the timelock for each target; every returned target still needs acceptance.
 export async function startHandover(contracts,timelockAddress) {
   const pending=[];
+  const prepared=[];
   for(const [label,contract] of contracts){
     if(!contract)throw new Error(`${label} governance target is unavailable`);
+    if(!isTwoStep(contract))throw new Error(`${label} does not support two-step ownership; use its historical deployment workflow`);
+    const previousOwner=await contract.owner();
+    // An ABI alone is not proof of deployed behavior. Legacy one-step bytecode
+    // lacks this getter; detect it before any target in the group is nominated.
+    await contract.pendingOwner();
+    prepared.push([label,contract,previousOwner]);
+  }
+  for(const [label,contract,previousOwner] of prepared){
     await (await contract.transferOwnership(timelockAddress)).wait();
-    if(isTwoStep(contract)){
-      if(!same(await contract.pendingOwner(),timelockAddress))throw new Error(`${label} did not name the timelock as pending owner`);
-      pending.push([label,contract]);
-    } else if(!same(await contract.owner(),timelockAddress)){
-      throw new Error(`${label} ownership transfer verification failed`);
-    }
+    if(!same(await contract.owner(),previousOwner))throw new Error(`${label} changed owner before acceptance`);
+    if(!same(await contract.pendingOwner(),timelockAddress))throw new Error(`${label} did not name the timelock as pending owner`);
+    pending.push([label,contract]);
   }
   return pending;
 }

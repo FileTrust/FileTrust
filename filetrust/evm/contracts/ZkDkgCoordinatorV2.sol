@@ -292,8 +292,8 @@ contract ZkDkgCoordinatorV2 is ReentrancyGuard {
         require(address(attemptController) == address(0) && manager.code.length != 0, ZkDkgV2_Error());
         IDkgAttemptController c = IDkgAttemptController(manager);
         require(c.coordinator() == address(this) && c.acl() == address(acl), ZkDkgV2_Error());
+        _dependencyUpdated(address(attemptController), address(c));
         attemptController = c;
-        emit AttemptControllerSet(manager);
     }
 
     modifier idleConfiguration() {
@@ -303,36 +303,36 @@ contract ZkDkgCoordinatorV2 is ReentrancyGuard {
 
     function setDisputeManager(address manager) external onlyAclOwner idleConfiguration {
         if (manager == address(0)) revert ZkDkgV2_Error();
+        _dependencyUpdated(address(disputeManager), address(IZkDkgDisputeManager_V2(manager)));
         disputeManager = IZkDkgDisputeManager_V2(manager);
-        emit DisputeManagerSet(manager);
     }
 
     function setReputationManager(address manager) external onlyAclOwner idleConfiguration {
         if (manager == address(0)) revert ZkDkgV2_Error();
+        _dependencyUpdated(address(reputationManager), address(manager));
         reputationManager = manager;
-        emit ReputationManagerSet(manager);
     }
 
     function setRewardManager(address manager) external onlyAclOwner {
         if (manager == address(0)) revert ZkDkgV2_Error();
+        _dependencyUpdated(address(rewardManager), address(manager));
         rewardManager = manager;
-        emit RewardManagerSet(manager);
     }
 
     function setGuardianWorkReward(address reward) external onlyAclOwner {
+        _dependencyUpdated(address(guardianWorkReward), address(reward));
         guardianWorkReward = reward;
-        emit GuardianWorkRewardSet(reward);
     }
 
     function setStakingManager(address manager) external onlyAclOwner {
         if (manager == address(0)) revert ZkDkgV2_Error();
+        _dependencyUpdated(address(stakingManager), address(manager));
         stakingManager = manager;
-        emit StakingManagerSet(manager);
     }
 
     function setGuardianShareProof(address _guardianShareProof) external onlyAclOwner {
+        _dependencyUpdated(address(guardianShareProof), address(_guardianShareProof));
         guardianShareProof = _guardianShareProof;
-        emit GuardianShareProofSet(_guardianShareProof);
     }
 
     function setMaxInactivitySeconds(uint256 _maxInactivitySeconds) external onlyAclOwner {
@@ -967,5 +967,10 @@ contract ZkDkgCoordinatorV2 is ReentrancyGuard {
         if (registry != address(0)) {
             require(IGuardianRegistry_ZkDkgV2(registry).isActiveGuardian(guardian), ZkDkgV2_GuardianNotEligible());
         }
+    }
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
     }
 }

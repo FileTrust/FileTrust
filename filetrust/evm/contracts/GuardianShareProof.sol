@@ -306,35 +306,36 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
 
     function setAccessControl(address aclAddress) external onlyOwner {
         require(aclAddress != address(0), "ShareProof: zero ACL");
+        _dependencyUpdated(address(acl), address(IAccessControlFT_ShareProof(aclAddress)));
         acl = IAccessControlFT_ShareProof(aclAddress);
-        emit AccessControlSet(aclAddress);
     }
 
     function setCoordinatorV2(address coordinatorV2Address) external onlyOwner {
         require(coordinatorV2Address != address(0), "ShareProof: zero coordinator");
+        _dependencyUpdated(address(coordinatorV2), address(IZkDkgCoordinatorV2_ShareProof(coordinatorV2Address)));
         coordinatorV2 = IZkDkgCoordinatorV2_ShareProof(coordinatorV2Address);
-        emit CoordinatorV2Set(coordinatorV2Address);
     }
 
     function setRewardManager(address manager) external onlyOwner {
+        _dependencyUpdated(address(rewardManager), address(manager));
         rewardManager = manager;
-        emit RewardManagerSet(manager);
     }
 
     function setReputationManager(address manager) external onlyOwner {
+        _dependencyUpdated(address(reputationManager), address(manager));
         reputationManager = manager;
-        emit ReputationManagerSet(manager);
     }
 
     /// @notice Bound once (Phase 2, D8): keys are replaced through the FileTrustVerifierRouter
     ///         this names, with a bounded transition window.
     function setSharePossessionVerifier(address verifier) external onlyOwner {
         require(verifier != address(0) && sharePossessionVerifier == address(0), "ShareProof: verifier bound once");
+        _dependencyUpdated(address(sharePossessionVerifier), address(verifier));
         sharePossessionVerifier = verifier;
-        emit SharePossessionVerifierSet(verifier);
     }
 
     function setStakingManager(address manager) external onlyOwner {
+        _dependencyUpdated(address(stakingManager), address(manager));
         stakingManager = manager;
     }
 
@@ -1641,4 +1642,9 @@ contract GuardianShareProof is FileTrustOwnable, ReentrancyGuard {
         return challengeBlockHash;
     }
 
+    /// @notice Canonical dependency update; legacy event declarations remain for historical decoding.
+    event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
+    function _dependencyUpdated(address previousDependency, address newDependency) private {
+        emit DependencyUpdated(msg.sig, previousDependency, newDependency);
+    }
 }
