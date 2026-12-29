@@ -47,8 +47,7 @@ interface IStakingManager_SP {
 
 interface IVaultKeeperRegistry_SP {
     function suspendVaultKeeper(address vkAddress, uint64 until) external;
-    function isEligibleVaultKeeper(address vk) external view returns (bool);
-    function deprecatedAt() external view returns (uint64);
+    function validateStorageOperation(address vk, uint8 operation) external view;
 }
 
 interface IFileRegistrationLifecycleGuard_SP {
@@ -348,16 +347,12 @@ contract StorageProofSC {
     ///      (VaultKeeperRegistry.deprecate), no new partition or sector is accepted here.
     ///      Existing ones keep updating, proving and being charged. One switch, kept in the
     ///      registry, because this contract has no room for its own.
-    function _requireVaultKeeperLayerOpen() private view {
-        if (IVaultKeeperRegistry_SP(vaultKeeperRegistry).deprecatedAt() != 0) revert ContractDeprecated();
+    function _requireStoragePermission(uint8 operation) private view {
+        if (vaultKeeperRegistry == address(0)) revert StorageProofInvariant(3);
+        IVaultKeeperRegistry_SP(vaultKeeperRegistry).validateStorageOperation(msg.sender, operation);
     }
 
-    modifier onlyEligibleVK() {
-        if (vaultKeeperRegistry == address(0)) revert StorageProofInvariant(3);
-        if (!IVaultKeeperRegistry_SP(vaultKeeperRegistry).isEligibleVaultKeeper(msg.sender))
-            revert StorageProofInvariant(4);
-        _;
-    }
+    modifier onlyServicingVK() { _requireStoragePermission(0); _; }
 
     // ─── Constructor / admin ──────────────────────────────────────────────────
 
@@ -434,6 +429,8 @@ contract StorageProofSC {
     }
 
     function setVaultKeeperRegistry(address vkr) external onlyOwner {
+        // A live generation cannot swap away its admission authority.
+        require(address(vaultKeeperRegistry) == address(0));
         _dependencyUpdated(address(vaultKeeperRegistry), vkr);
         vaultKeeperRegistry = vkr;
     }
@@ -677,7 +674,7 @@ contract StorageProofSC {
     function registerOrUpdateSector(
         bytes32 sectorId, bytes32 sectorRoot, uint64 expiration,
         uint32 sectorBlockCount, uint16 challengeCount
-    ) external onlyEligibleVK returns (bytes32 sectorKey) {
+    ) external onlyServicingVK returns (bytes32 sectorKey) {
         require(sectorRoot != bytes32(0) && expiration > block.timestamp);
         require(sectorBlockCount > 0);
         require(challengeCount > 0 && challengeCount <= maxChallengeCount);
@@ -686,7 +683,7 @@ contract StorageProofSC {
         sectorKey = sectorKeyOf(msg.sender, sectorId);
         SectorInfo storage s = sectors[sectorKey];
         if (s.vk == address(0)) {
-            _requireVaultKeeperLayerOpen();
+            _requireStoragePermission(1);
             s.vk = msg.sender; s.sectorId = sectorId; s.sectorRoot = sectorRoot;
             s.expiration = expiration; s.registeredAt = uint64(block.timestamp);
             s.updatedAt = uint64(block.timestamp); s.sectorBlockCount = sectorBlockCount;
@@ -704,9 +701,7 @@ contract StorageProofSC {
 
     function setSectorActive(bytes32 sectorId, bool active) external {
         if (active) {
-            if (vaultKeeperRegistry == address(0)) revert StorageProofInvariant(3);
-            if (!IVaultKeeperRegistry_SP(vaultKeeperRegistry).isEligibleVaultKeeper(msg.sender))
-                revert StorageProofInvariant(4);
+            _requireStoragePermission(0);
         }
         bytes32 sk = sectorKeyOf(msg.sender, sectorId);
         require(sectors[sk].vk == msg.sender);
@@ -714,7 +709,7 @@ contract StorageProofSC {
         emit SectorStatusChanged(sk, msg.sender, active);
     }
 
-    function openChallenge(bytes32 sectorId, uint64 round) external onlyEligibleVK returns (bytes32 seed) {
+    function openChallenge(bytes32 sectorId, uint64 round) external onlyServicingVK returns (bytes32 seed) {
         bytes32 sk = sectorKeyOf(msg.sender, sectorId);
         SectorInfo storage s = sectors[sk];
         require(s.vk == msg.sender && s.active && s.expiration > block.timestamp);
@@ -729,7 +724,7 @@ contract StorageProofSC {
     }
 
     function submitZkSectorProof(bytes32 sectorId, uint64 round, bytes calldata proof, uint256[] calldata publicInputs)
-        external onlyEligibleVK onlySectorVk(sectorKeyOf(msg.sender, sectorId))
+        external onlyServicingVK onlySectorVk(sectorKeyOf(msg.sender, sectorId))
     {
         bytes32 sk = sectorKeyOf(msg.sender, sectorId);
         SectorInfo storage s = sectors[sk];
@@ -772,7 +767,7 @@ contract StorageProofSC {
         bytes32[] calldata sectorIds, bytes32[] calldata sectorRoots,
         uint32[] calldata sectorBlockCounts, bytes32[] calldata pieceCommitments,
         uint64 expiration, uint16 challengeCount
-    ) external onlyEligibleVK returns (bytes32 pKey) {
+    ) external onlyServicingVK returns (bytes32 pKey) {
         uint256 k = sectorIds.length;
         require(k > 0 && k <= partitionCircuitSectors);
         require(sectorRoots.length == k && sectorBlockCounts.length == k);
@@ -790,8 +785,8 @@ contract StorageProofSC {
         pKey = partitionKeyOf(msg.sender, deadlineIndex, partitionIndex);
         PartitionInfo storage p = partitions[pKey];
         bool firstRegistration = p.vk == address(0);
-        if (firstRegistration) _requireVaultKeeperLayerOpen();
         uint8 partitionKind = partitionKindOf(partitionIndex);
+        if (firstRegistration) _requireStoragePermission(partitionKind + 1);
         bytes32 newContentHash = keccak256(abi.encode(
             deadlineIndex,
             partitionIndex,
@@ -900,7 +895,7 @@ contract StorageProofSC {
     }
 
     function deactivatePartition(uint8 deadlineIndex, uint8 partitionIndex)
-        external onlyEligibleVK returns (bytes32 pKey)
+        external onlyServicingVK returns (bytes32 pKey)
     {
         pKey = partitionKeyOf(msg.sender, deadlineIndex, partitionIndex);
         PartitionInfo storage p = partitions[pKey];
@@ -947,7 +942,7 @@ contract StorageProofSC {
 
     // ─── Legacy two-tx partition proof path ───────────────────────────────────
 
-    function openPartitionChallenge(bytes32 pKey, uint64 round) external onlyEligibleVK returns (bytes32 seed) {
+    function openPartitionChallenge(bytes32 pKey, uint64 round) external onlyServicingVK returns (bytes32 seed) {
         PartitionInfo storage p = partitions[pKey];
         require(p.vk == msg.sender && p.active && p.expiration > block.timestamp);
         require(round == currentRound());
@@ -961,7 +956,7 @@ contract StorageProofSC {
     }
 
     /// @notice Legacy two-tx proof submission. Requires a prior openPartitionChallenge.
-    function submitPartitionZkProof(bytes32 pKey, uint64 round, bytes calldata proof, uint256[] calldata publicInputs) external onlyEligibleVK {
+    function submitPartitionZkProof(bytes32 pKey, uint64 round, bytes calldata proof, uint256[] calldata publicInputs) external onlyServicingVK {
         if (partitionSnapshotProof != address(0)) revert StorageProofInvariant(19);
         PartitionInfo storage p = partitions[pKey];
         require(p.vk == msg.sender && p.active && address(partitionVerifier) != address(0));
@@ -1018,7 +1013,7 @@ contract StorageProofSC {
     /// A concurrent content change makes the public inputs stale and the transaction reverts.
     function submitPartitionZkProofDeterministic(
         bytes32 pKey, uint64 round, bytes calldata proof, uint256[] calldata publicInputs
-    ) external onlyEligibleVK {
+    ) external onlyServicingVK {
         PartitionInfo storage p = partitions[pKey];
         if (p.vk != msg.sender) revert StorageProofInvariant(17);
         if (!p.active) revert StorageProofInvariant(18);

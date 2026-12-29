@@ -31,6 +31,7 @@ import {FileTrustDeprecatable} from "./governance/FileTrustDeprecatable.sol";
 interface IVaultKeeperRegistry_FR {
     function updateLatestServiceEnd(address vk, uint64 serviceEnd) external;
     function isEligibleVaultKeeper(address vk) external view returns (bool);
+    function isServicingVaultKeeper(address vk) external view returns (bool);
 }
 
 /// @notice Minimal read-only interface for StorageProofSC used by FileRegistrationSC.
@@ -383,6 +384,8 @@ contract FileRegistrationSC is FileTrustDeprecatable {
 
     function setVaultKeeperRegistry(address _vkr) external {
         if (!(msg.sender == owner)) revert AdministrativeError(1);
+        // A live generation cannot swap away its admission authority.
+        require(address(vaultKeeperRegistry) == address(0));
         _dependencyUpdated(address(vaultKeeperRegistry), address(_vkr));
         vaultKeeperRegistry = _vkr;
     }
@@ -693,7 +696,7 @@ contract FileRegistrationSC is FileTrustDeprecatable {
         require(rec.vkAddress  == msg.sender,  "FileReg: not record VK");
         require(vaultKeeperRegistry != address(0), "FileReg: VK registry not configured");
         require(
-            IVaultKeeperRegistry_FR(vaultKeeperRegistry).isEligibleVaultKeeper(msg.sender),
+            IVaultKeeperRegistry_FR(vaultKeeperRegistry).isServicingVaultKeeper(msg.sender),
             "FileReg: VK not eligible"
         );
         require(rec.partitionLinked,            "FileReg: not yet linked");

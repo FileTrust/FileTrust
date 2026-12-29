@@ -30,7 +30,7 @@ import {ProofAuthorityDomains} from "./ProofAuthorityDomains.sol";
 import "./IStorageProofVerifier.sol";
 
 interface IVaultKeeperRegistry_PS {
-    function isEligibleVaultKeeper(address vk) external view returns (bool);
+    function isServicingVaultKeeper(address vk) external view returns (bool);
 }
 
 interface IStorageProofSnapshotSource_PS {
@@ -315,6 +315,8 @@ contract PartitionSnapshotProofSC {
 
     function setVaultKeeperRegistry(address registry) external onlyOwner {
         require(registry != address(0), "SnapshotProof: zero registry");
+        // A live generation cannot swap away its admission authority.
+        require(address(vaultKeeperRegistry) == address(0));
         _dependencyUpdated(address(vaultKeeperRegistry), address(IVaultKeeperRegistry_PS(registry)));
         vaultKeeperRegistry = IVaultKeeperRegistry_PS(registry);
     }
@@ -393,7 +395,7 @@ contract PartitionSnapshotProofSC {
         require(!frozenSnapshots[pKey].exists, "SnapshotProof: snapshot already frozen");
         require(address(capacityProof) != address(0), "SnapshotProof: capacity proof unset");
         require(address(vaultKeeperRegistry) != address(0), "SnapshotProof: registry unset");
-        require(vaultKeeperRegistry.isEligibleVaultKeeper(msg.sender), "SnapshotProof: VK not eligible");
+        require(vaultKeeperRegistry.isServicingVaultKeeper(msg.sender), "SnapshotProof: VK not eligible");
         (
             address vk,
             uint8 partitionKind,

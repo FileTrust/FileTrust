@@ -36,6 +36,9 @@ interface IDirVaultKeeperRegistry {
         uint64 suspendedUntil;
         uint32 maxServiceDays;
     }
+    function getSuspensionStatus(address vk) external view returns (
+        bool, uint64, uint64, bool, bool, bool, bool, bool
+    );
     function getVaultKeeperCount() external view returns (uint256);
     function getVaultKeeperPage(uint256 offset, uint256 limit) external view returns (address[] memory);
     function getVaultKeeper(address vk) external view returns (VaultKeeperProfile memory);
@@ -339,7 +342,7 @@ contract NetworkDirectoryReader {
             r.ok = true;
             r.storageFee = p.storageFee;
             r.stake = p.stake;
-            r.active = p.active;
+            // Only advertise effective eligibility, including undelivered decisions.
             r.registeredAt = uint64(p.registeredAt);
             r.lastHeartbeat = uint64(p.lastHeartbeat);
             r.suspendedUntil = p.suspendedUntil;
@@ -347,6 +350,12 @@ contract NetworkDirectoryReader {
         } catch {
             return r;
         }
+        try reg.getSuspensionStatus(vk) returns (
+            bool known, uint64 protocolUntil, uint64, bool, bool, bool, bool, bool eligible
+        ) {
+            r.active = known && eligible;
+            if (protocolUntil > r.suspendedUntil) r.suspendedUntil = protocolUntil;
+        } catch { r.active = false; }
         try reg.vaultKeeperPeerId(vk) returns (string memory s) { r.peerId = s; } catch {}
         try reg.maxPieceSizeBytes(vk) returns (uint64 v) { r.maxPieceSizeBytes = v; } catch {}
         try reg.admissionClosed(vk) returns (bool v) { r.admissionClosed = v; } catch {}

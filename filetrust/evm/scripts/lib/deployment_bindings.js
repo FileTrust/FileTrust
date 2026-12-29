@@ -44,6 +44,8 @@ export function requireCanonicalDeploymentArtifacts(workspace, canonicalWorkspac
 }
 
 export const DEPLOYMENT_BINDINGS = {
+  VaultKeeperRegistry: { suspensionSource: 'StorageReceiptDispute', authorizedFileRegistrar: 'FileRegistrationSC', stakingManager: 'StakingManager' },
+  StorageReceiptDispute: { vkRegistry: 'VaultKeeperRegistry', storageProof: 'StorageProofSC', fileRegistration: 'FileRegistrationSC', stakingManager: 'StakingManager', reputationManager: 'ReputationManager', vkEscrow: 'VKEscrow' },
   AccessControlFT: { guardianRegistry: 'GuardianRegistry', rewardManager: 'RewardManager', telgV2: 'TElGv2', dkgV2: 'ZkDkgCoordinatorV2' },
   DataVault: { acl: 'AccessControlFT', rewardManager: 'RewardManager', dkgV2: 'ZkDkgCoordinatorV2' },
   TElGv2: { acl: 'AccessControlFT', dataVault: 'DataVault', coordinator: 'ZkDkgCoordinatorV2', disputeManager: 'ZkDkgDisputeManager', reputationManager: 'ReputationManager', rewardManager: 'RewardManager', stakingManager: 'StakingManager', guardianShareProof: 'GuardianShareProof', guardianWorkReward: 'GuardianWorkReward', v2PrePartialVerifier: 'PrePartialVerifierRouter' },
@@ -103,6 +105,12 @@ export async function validateDeploymentBindings(ethers, deployed) {
     }
   }
   await validateGuardianHistoryBindings(ethers, contracts, instances);
+  for (const name of ['StorageReceiptDispute', 'StorageProofSC']) {
+    if (!await instances.VaultKeeperRegistry.authorizedEnforcers(contracts[name])) throw new Error(`Missing VK enforcer ${name}`);
+  }
+  if (await instances.StorageReceiptDispute.suspensionSeconds_major() !== 259200n) {
+    throw new Error('Invalid W6 admission suspension duration');
+  }
   const { StakingManager: staking, RewardManager: rewards, ReputationManager: reputation } = instances;
   if (!await staking.slashersBound() || !await rewards.rewardersBound()) {
     throw new Error('Deployment permissions were not finalized');
