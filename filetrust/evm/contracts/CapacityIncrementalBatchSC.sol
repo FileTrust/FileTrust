@@ -75,7 +75,7 @@ interface ISnapshotProofBinding_IB {
 }
 
 interface IVaultKeeperRegistry_IB {
-    function isEligibleVaultKeeper(address vk) external view returns (bool);
+    function isServicingVaultKeeper(address vk) external view returns (bool);
 }
 
 /// @title CapacityIncrementalBatchSC
@@ -285,7 +285,7 @@ contract CapacityIncrementalBatchSC {
         external returns (uint64 batchId)
     {
         if (vaultKeeperRegistry == address(0) ||
-            !IVaultKeeperRegistry_IB(vaultKeeperRegistry).isEligibleVaultKeeper(msg.sender)) {
+            !IVaultKeeperRegistry_IB(vaultKeeperRegistry).isServicingVaultKeeper(msg.sender)) {
             revert NotEligibleVaultKeeper();
         }
         if (activeBatchIdOf[msg.sender] != 0) revert BatchAlreadyActive();

@@ -29,6 +29,7 @@ pragma solidity ^0.8.37;
 ///         registered, staked Vault Keepers.
 interface IVaultKeeperRegistry_CP {
     function isEligibleVaultKeeper(address vk) external view returns (bool);
+    function isVaultKeeperAuthorized(address vk, bool newBusiness) external view returns (bool);
     function defaultAdmissionMarginBytes() external view returns (uint64);
 }
 
@@ -331,13 +332,17 @@ contract CapacityProofSC {
         _;
     }
 
-    modifier onlyEligibleVK() {
+    modifier onlyAuthorizedVK(bool newBusiness) {
+        _requireAuthorization(newBusiness);
+        _;
+    }
+
+    function _requireAuthorization(bool newBusiness) private view {
         require(vaultKeeperRegistry != address(0), "CP: registry unset");
         require(
-            IVaultKeeperRegistry_CP(vaultKeeperRegistry).isEligibleVaultKeeper(msg.sender),
+            IVaultKeeperRegistry_CP(vaultKeeperRegistry).isVaultKeeperAuthorized(msg.sender, newBusiness),
             "CP: VK not eligible"
         );
-        _;
     }
 
     /// @param certificationContract_ deployed CapacityCertificationSC. The reciprocal
@@ -382,6 +387,8 @@ contract CapacityProofSC {
 
     function setVaultKeeperRegistry(address registry) external onlyOwner {
         require(registry != address(0), "CP: zero registry");
+        // A live generation cannot swap away its admission authority.
+        require(address(vaultKeeperRegistry) == address(0));
         _dependencyUpdated(address(vaultKeeperRegistry), address(registry));
         vaultKeeperRegistry = registry;
     }
@@ -432,7 +439,7 @@ contract CapacityProofSC {
         emit MaxManifestOverheadBytesSet(bytes_);
     }
 
-    function declareCapacity(uint64 totalCapacityBytes) external onlyEligibleVK {
+    function declareCapacity(uint64 totalCapacityBytes) external onlyAuthorizedVK(true) {
         require(totalCapacityBytes > 0, "CP: zero capacity");
         uint256 committed = uint256(quoteReservedBytes[msg.sender]) +
             uint256(allocatedStoredBytes[msg.sender]);
@@ -460,7 +467,7 @@ contract CapacityProofSC {
         bytes32 registrationCommitment,
         uint64 reservedBytes,
         uint64 expiresAt
-    ) external onlyEligibleVK {
+    ) external onlyAuthorizedVK(true) {
         require(registrationCommitment != bytes32(0), "CP: zero commitment");
         require(reservedBytes > 0, "CP: zero reservation");
         require(expiresAt > block.timestamp, "CP: expiry in past");
@@ -485,7 +492,7 @@ contract CapacityProofSC {
         // stale historical proof must never be usable to create fresh storage
         // obligations even if a buggy or malicious VK advertises itself open.
         require(
-            isAdmissionOpen(msg.sender, reservedBytes),
+            _hasSpace(msg.sender, reservedBytes),
             "CP: admission"
         );
         quoteReservations[registrationCommitment] = QuoteReservation({
@@ -520,7 +527,7 @@ contract CapacityProofSC {
     /// @notice After privately verifying escrow, the owning VK leases the
     ///         reservation for an active/resumable transfer. No payment or DO
     ///         linkage is revealed. Monotonic bounded renewals are idempotent.
-    function activateQuote(bytes32 registrationCommitment, uint64 activeUntil) external {
+    function activateQuote(bytes32 registrationCommitment, uint64 activeUntil) external onlyAuthorizedVK(true) {
         QuoteReservation storage reservation = quoteReservations[registrationCommitment];
         require(reservation.vk == msg.sender, "CP: not quote VK");
         require(
@@ -836,7 +843,7 @@ contract CapacityProofSC {
     ///      This function therefore refuses BATCH_MODE_INCREMENTAL outright, and every path
     ///      below remains the pre-G.2 full-sweep behaviour.
     function beginProofEpoch(uint64 epochId, uint64 targetRound, uint8 mode)
-        external onlyEligibleVK
+        external onlyAuthorizedVK(false)
     {
         // G.2B: the campaign coordinator owns both the batch-mode vocabulary and the
         // proof-authority id namespace. It validates `mode` and confirms that `epochId` lies in
@@ -904,7 +911,7 @@ contract CapacityProofSC {
     /// @notice Abort an epoch whose immutable cutoff can no longer be completed.
     ///         Partial progress never replaces the last completed capacity proof.
     ///         Retrying an already-aborted epoch is intentionally idempotent.
-    function abortProofEpoch(uint64 epochId) external onlyEligibleVK {
+    function abortProofEpoch(uint64 epochId) external onlyAuthorizedVK(false) {
         _abortProofEpoch(msg.sender, epochId);
     }
 
@@ -1179,12 +1186,16 @@ contract CapacityProofSC {
     /// advertised capacity the chain then refused.
     ///
     /// The arithmetic itself lives in CapacityCertificationSC because this contract is at its
-    /// hard 23,000-byte budget; reserveQuote calls this function, so there remains exactly one
+    /// hard 23,000-byte budget; reserveQuote and this view share _hasSpace, so there remains exactly one
     /// admission calculation on chain.
     function isAdmissionOpen(address vk, uint64 requestedBytes) public view returns (bool) {
         IVaultKeeperRegistry_CP registry = IVaultKeeperRegistry_CP(vaultKeeperRegistry);
         if (!registry.isEligibleVaultKeeper(vk)) return false;
-        uint64 margin = registry.defaultAdmissionMarginBytes();
+        return _hasSpace(vk, requestedBytes);
+    }
+
+    function _hasSpace(address vk, uint64 requestedBytes) private view returns (bool) {
+        uint64 margin = IVaultKeeperRegistry_CP(vaultKeeperRegistry).defaultAdmissionMarginBytes();
         uint64 safeAllocatable = ICapacityCertification_CP(certificationContract)
             .safeAllocatableBytes(
                 vk,

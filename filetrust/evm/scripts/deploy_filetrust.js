@@ -1787,6 +1787,7 @@ async function main() {
       console.log("StorageReceiptDispute.reputationManager set to:", reputationManagerAddress);
 
       await (await receiptDispute.setVKRegistry(vaultKeeperRegistryAddress)).wait();
+      await (await vaultKeeperRegistry.setSuspensionSource(storageReceiptDisputeAddress)).wait();
       console.log("StorageReceiptDispute.vkRegistry set to:", vaultKeeperRegistryAddress);
 
       await (await reputationManager.setProtocolContract(storageReceiptDisputeAddress, true)).wait();

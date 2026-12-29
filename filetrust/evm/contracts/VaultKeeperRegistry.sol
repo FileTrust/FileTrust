@@ -41,6 +41,26 @@ interface IRewardManager_VKR {
     function creditVKJoin(address vk) external;
 }
 
+interface IVKDisputeSource {
+    function vkRegistry() external view returns (address);
+    function suspendedUntil(address vk) external view returns (uint64);
+    function fileRegistration() external view returns (address);
+    function storageProof() external view returns (address);
+}
+
+interface IVKFileHistory {
+    function fileRecords(bytes32 commitment) external view returns (
+        bytes32, bytes32, address, uint8, uint8, uint64, uint64, bool, bytes32);
+}
+
+interface IVKPartitionHistory {
+    function partitionKeyOf(address vk, uint8 deadline, uint8 partition) external view returns (bytes32);
+    function getPartitionProofStatus(bytes32 key) external view returns (address, bool, uint64, uint64);
+    function partitionLastCurrentProofAt(bytes32 key) external view returns (uint64);
+    function getPartitionSectorRoots(bytes32 key) external view returns (bytes32[] memory);
+    function getPartitionPieceCommitments(bytes32 key) external view returns (bytes32[] memory);
+}
+
 contract VaultKeeperRegistry is FileTrustDeprecatable {
     struct VaultKeeperProfile {
         address vkAddress;
@@ -169,11 +189,6 @@ contract VaultKeeperRegistry is FileTrustDeprecatable {
         _;
     }
 
-    modifier onlyEligible() {
-        require(isEligibleVaultKeeper(msg.sender), "VKRegistry: insufficient stake");
-        _;
-    }
-
     constructor() {
         owner = msg.sender;
     }
@@ -207,6 +222,7 @@ contract VaultKeeperRegistry is FileTrustDeprecatable {
 
     function setStakingManager(address _sm) external onlyOwner {
         require(_sm != address(0), "VKRegistry: zero stakingManager");
+        require(stakingManager == address(0) || _sm == stakingManager, "VKRegistry: staking bound");
         _dependencyUpdated(address(stakingManager), address(_sm));
         stakingManager = _sm;
     }
@@ -217,6 +233,8 @@ contract VaultKeeperRegistry is FileTrustDeprecatable {
     }
 
     function setFileRegistrar(address _fr) external onlyOwner {
+        require(authorizedFileRegistrar == address(0) || _fr == authorizedFileRegistrar,
+                "VKRegistry: registrar bound");
         _dependencyUpdated(address(authorizedFileRegistrar), address(_fr));
         authorizedFileRegistrar = _fr;
     }
@@ -367,6 +385,8 @@ contract VaultKeeperRegistry is FileTrustDeprecatable {
     ) internal {
         _requireNotDeprecated();
         require(!isRegisteredVaultKeeper[msg.sender], "VKRegistry: already registered");
+        (bool known, uint64 until) = _protocolSuspension(msg.sender);
+        require(known && until == 0, "VKRegistry: invalid admission context");
         require(bytes(peerId).length > 0, "VKRegistry: empty peerId");
         require(stakingManager != address(0), "VKRegistry: staking not configured");
         require(_stakeWithPendingDeposit(msg.sender, msg.value) >= _minStake(), "VKRegistry: insufficient stake");
@@ -449,28 +469,56 @@ contract VaultKeeperRegistry is FileTrustDeprecatable {
     }
 
     function setActive(bool active) external onlyRegistered {
+        Recovery storage r = _recovery[msg.sender];
         if (active) {
-            require(_hasMinimumStake(msg.sender), "VKRegistry: insufficient stake");
-            // Cannot reactivate while a temporary suspension is in force.
-            require(!_isSuspended(msg.sender), "VKRegistry: still suspended");
+            _activate(msg.sender, r, false);
+        } else {
+            // A later keeper job or unrelated caller cannot undo an explicit opt-out.
+            r.voluntary = true;
+            vaultKeepers[msg.sender].active = false;
+            vaultKeepers[msg.sender].lastHeartbeat = block.timestamp;
+            emit VaultKeeperStatusChanged(msg.sender, false);
         }
-        vaultKeepers[msg.sender].active = active;
-        vaultKeepers[msg.sender].lastHeartbeat = block.timestamp;
-
-        emit VaultKeeperStatusChanged(msg.sender, active);
     }
 
+    /// Anyone may finish an expired W6 episode. Other inactive states require
+    /// the VK's own explicit setActive(true), with the same admission checks.
+    function recoverVaultKeeper(address vk) external {
+        Recovery storage r = _recovery[vk];
+        require(isRegisteredVaultKeeper[vk] && !r.voluntary && !r.manual, "VKRegistry: explicit activation required");
+        _activate(vk, r, true);
+    }
+
+    function _activate(address vk, Recovery storage r, bool automatic) private {
+        (bool known, uint64 until) = _protocolSuspension(vk);
+        require(known, "VKRegistry: suspension context unavailable");
+        require(until <= block.timestamp && vaultKeepers[vk].suspendedUntil <= block.timestamp,
+                "VKRegistry: still suspended");
+        require(_hasMinimumStake(vk), "VKRegistry: insufficient stake");
+        require(!automatic || until > r.until, "VKRegistry: no pending recovery");
+        // M-08 settles collectible amounts in the original judgment. Funded
+        // credits are already deducted, and D2 unknowns do not create debt.
+        if (until > r.until) {
+            r.until = until;
+            r.recoveredAt = uint64(block.timestamp);
+            emit VaultKeeperRecovered(vk, until, r.recoveredAt);
+        }
+        r.voluntary = false;
+        r.manual = false;
+        vaultKeepers[vk].active = true;
+        vaultKeepers[vk].lastHeartbeat = block.timestamp;
+        emit VaultKeeperStatusChanged(vk, true);
+    }
+
+    // Existing-file clients need working endpoint discovery during a restriction.
+    // Neither operation grants eligibility or changes the admission decision.
     function heartbeat() external onlyRegistered {
-        require(isEligibleVaultKeeper(msg.sender), "VKRegistry: insufficient stake");
         vaultKeepers[msg.sender].lastHeartbeat = block.timestamp;
         emit VaultKeeperHeartbeat(msg.sender, block.timestamp);
     }
 
     function updateEndpoint(bytes32 endpointHash, uint64 seq) external onlyRegistered {
         require(endpointHash != bytes32(0), "VKRegistry: empty endpoint hash");
-        require(_hasMinimumStake(msg.sender), "VKRegistry: insufficient stake");
-        require(!_isSuspended(msg.sender), "VKRegistry: still suspended");
-
         VaultKeeperEndpoint storage endpoint = vaultKeeperEndpoints[msg.sender];
         require(seq > endpoint.seq, "VKRegistry: stale endpoint seq");
 
@@ -528,17 +576,20 @@ contract VaultKeeperRegistry is FileTrustDeprecatable {
                 "VKRegistry: not authorized");
         require(isRegisteredVaultKeeper[vkAddress], "VKRegistry: unknown VK");
         require(until > block.timestamp, "VKRegistry: until must be future");
+        // A shorter restriction (including delayed delivery) cannot erase a longer one.
+        if (until <= vaultKeepers[vkAddress].suspendedUntil) return;
         vaultKeepers[vkAddress].suspendedUntil = until;
         vaultKeepers[vkAddress].active = false;
         emit VaultKeeperSuspended(vkAddress, until);
         emit VaultKeeperStatusChanged(vkAddress, false);
     }
 
-    // Deactivate (permanently).  Owner or authorized enforcer only (W6).
+    // Reversible administrative deactivation. Never an automatic W6 penalty.
     function deactivateVaultKeeper(address vkAddress) external {
         require(msg.sender == owner || authorizedEnforcers[msg.sender],
                 "VKRegistry: not authorized");
         require(isRegisteredVaultKeeper[vkAddress], "VKRegistry: unknown VK");
+        _recovery[vkAddress].manual = true;
         vaultKeepers[vkAddress].active = false;
         emit VaultKeeperStatusChanged(vkAddress, false);
     }
@@ -557,7 +608,9 @@ contract VaultKeeperRegistry is FileTrustDeprecatable {
 
     /// @notice Returns true if the VK is currently in a temporary suspension window.
     function isVKSuspended(address vkAddress) external view returns (bool) {
-        return vaultKeepers[vkAddress].suspendedUntil > block.timestamp;
+        (bool known, uint64 until) = _protocolSuspension(vkAddress);
+        require(known, "VKRegistry: suspension context unavailable");
+        return until > block.timestamp || vaultKeepers[vkAddress].suspendedUntil > block.timestamp;
     }
 
     function getAllVaultKeepers() external view returns (address[] memory) {
@@ -637,12 +690,16 @@ contract VaultKeeperRegistry is FileTrustDeprecatable {
     }
 
     function _hasMinimumStake(address vkAddress) internal view returns (bool) {
-        return _stakeOf(vkAddress) >= _minStake();
+        if (stakingManager == address(0)) return false;
+        try IStakingManager_VKR(stakingManager).stakeOf(vkAddress) returns (uint256 stake) {
+            return stake >= _minStake();
+        } catch { return false; }
     }
 
     function _isSuspended(address vkAddress) internal view returns (bool) {
-        return vaultKeepers[vkAddress].suspendedUntil != 0 &&
-            block.timestamp < vaultKeepers[vkAddress].suspendedUntil;
+        if (vaultKeepers[vkAddress].suspendedUntil > block.timestamp) return true;
+        (bool known, uint64 until) = _protocolSuspension(vkAddress);
+        return !known || until > _recovery[vkAddress].until;
     }
 
     function _stakeOf(address vkAddress) internal view returns (uint256) {
@@ -671,5 +728,112 @@ contract VaultKeeperRegistry is FileTrustDeprecatable {
     event DependencyUpdated(bytes4 indexed setter, address indexed previousDependency, address indexed newDependency);
     function _dependencyUpdated(address previousDependency, address newDependency) private {
         emit DependencyUpdated(msg.sig, previousDependency, newDependency);
+    }
+
+    // Append only. One packed checkpoint per VK, independent of dispute count.
+    struct Recovery {
+        uint64 until;
+        uint64 recoveredAt;
+        bool voluntary;
+        bool manual;
+    }
+    IVKDisputeSource public suspensionSource;
+    mapping(address => Recovery) private _recovery;
+    event VaultKeeperRecovered(address indexed vk, uint64 originalUntil, uint64 recoveredAt);
+
+    /// The adjudicator's decision is authoritative even when registry delivery
+    /// fails. Enforcer role rotation cannot unbind, shorten or dismiss it.
+    function setSuspensionSource(address source) external onlyOwner {
+        require(address(suspensionSource) == address(0) && source.code.length != 0,
+                "VKRegistry: invalid suspension source");
+        require(IVKDisputeSource(source).vkRegistry() == address(this), "VKRegistry: source mismatch");
+        _dependencyUpdated(address(0), source);
+        suspensionSource = IVKDisputeSource(source);
+    }
+
+    function _protocolSuspension(address vk) private view returns (bool known, uint64 until) {
+        IVKDisputeSource source = suspensionSource;
+        if (address(source) == address(0)) return (false, 0);
+        try source.vkRegistry() returns (address registry) {
+            if (registry != address(this)) return (false, 0);
+        } catch { return (false, 0); }
+        try source.suspendedUntil(vk) returns (uint64 deadline) {
+            return (true, deadline);
+        } catch { return (false, 0); }
+    }
+
+    /// Raw registry delivery and authoritative judgment are intentionally separate.
+    /// No customer, file, receipt, access-request or payment identity is exposed.
+    function getSuspensionStatus(address vk) external view returns (
+        bool known, uint64 protocolUntil, uint64 registryUntil, bool recoveryRequired,
+        bool voluntary, bool sufficientStake, bool canRecover, bool eligible
+    ) {
+        (known, protocolUntil) = _protocolSuspension(vk);
+        registryUntil = vaultKeepers[vk].suspendedUntil;
+        Recovery storage r = _recovery[vk];
+        recoveryRequired = protocolUntil > r.until;
+        voluntary = r.voluntary;
+        sufficientStake = _hasMinimumStake(vk);
+        bool ready = isRegisteredVaultKeeper[vk] && known && sufficientStake &&
+            protocolUntil <= block.timestamp && registryUntil <= block.timestamp;
+        canRecover = ready && recoveryRequired && !voluntary && !r.manual;
+        eligible = ready && !recoveryRequired && vaultKeepers[vk].active;
+    }
+
+    function recoveryCheckpoint(address vk) external view returns (uint64 until, uint64 recoveredAt) {
+        Recovery storage r = _recovery[vk];
+        return (r.until, r.recoveredAt);
+    }
+
+    /// Required adjudication read for a possible subsequent episode. An old
+    /// signature, its claimed timestamp, or an unrelated proof is insufficient.
+    /// Reads only the disputed slot's bounded manifest, never the VK's history.
+    function hasNewW6Evidence(
+        address vk, bytes32 commitment, bytes32 sectorRoot, uint8 deadline, uint8 partition
+    ) external view returns (bool) {
+        IVKDisputeSource source = suspensionSource;
+        require(msg.sender == address(source), "VKRegistry: only dispute source");
+        Recovery storage r = _recovery[vk];
+        if (r.recoveredAt == 0 || r.until != source.suspendedUntil(vk) || commitment == bytes32(0)) return false;
+        (bytes32 root, bytes32 piece, address ownerVK, uint8 dl, uint8 pt,, uint64 registeredAt,,) =
+            IVKFileHistory(source.fileRegistration()).fileRecords(commitment);
+        if (ownerVK != vk || sectorRoot != root || dl != deadline || pt != partition) return false;
+        // Registration itself requires eligibility. Even in a block shared
+        // with recovery, it could not have preceded the checkpoint.
+        if (registeredAt >= r.recoveredAt) return true;
+        IVKPartitionHistory proof = IVKPartitionHistory(source.storageProof());
+        bytes32 key = proof.partitionKeyOf(vk, dl, pt);
+        (address partitionVK, bool active,, uint64 versionAt) = proof.getPartitionProofStatus(key);
+        if (partitionVK != vk || !active ||
+            (versionAt <= r.recoveredAt && proof.partitionLastCurrentProofAt(key) <= r.recoveredAt)) return false;
+        bytes32[] memory roots = proof.getPartitionSectorRoots(key);
+        bytes32[] memory pieces = proof.getPartitionPieceCommitments(key);
+        for (uint256 i = 0; i < roots.length && i < pieces.length; ++i) {
+            if (roots[i] == root && pieces[i] == piece) return true;
+        }
+        return false;
+    }
+
+    /// Callers still authenticate exact record ownership, proof authority,
+    /// membership and service deadlines. This is never a new-admission gate.
+    function isServicingVaultKeeper(address vk) external view returns (bool) {
+        return isRegisteredVaultKeeper[vk];
+    }
+
+    function isVaultKeeperAuthorized(address vk, bool newBusiness) external view returns (bool) {
+        return newBusiness ? isEligibleVaultKeeper(vk) : isRegisteredVaultKeeper[vk];
+    }
+
+    error StorageProofInvariant(uint8 code);
+
+    /// StorageProofSC operations: 0 servicing, 1 new sector, 2 new data
+    /// partition, 3 new free-capacity partition. Migration can need a new
+    /// data destination. It still cannot admit a new file under suspension.
+    function validateStorageOperation(address vk, uint8 operation) external view {
+        if (!isRegisteredVaultKeeper[vk] || operation > 3) revert StorageProofInvariant(4);
+        if (operation == 0) return;
+        if (deprecatedAt != 0) revert ContractDeprecated();
+        if (!isEligibleVaultKeeper(vk) &&
+            !(operation == 2 && latestServiceEnd[vk] > block.timestamp)) revert StorageProofInvariant(4);
     }
 }

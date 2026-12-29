@@ -84,6 +84,8 @@ interface IVaultKeeperRegistry_W6 {
     function isRegisteredVaultKeeper(address vk) external view returns (bool);
     function suspendVaultKeeper(address vkAddress, uint64 until) external;
     function deactivateVaultKeeper(address vkAddress) external;
+    function hasNewW6Evidence(address vk, bytes32 commitment, bytes32 sectorRoot,
+                              uint8 deadline, uint8 partition) external view returns (bool);
     function admissionClosed(address vkAddress) external view returns (bool);
     function isAdmissionOpen(address vkAddress) external view returns (bool);
     function wasAdmissionOpenAt(address vkAddress, uint64 timestamp) external view returns (bool);
@@ -155,8 +157,8 @@ interface ICapacityProof_Dispute {
 ///   4. If valid:   records DisputeValid and immediately:
 ///        a. Slashes stake (StakingManager)
 ///        b. Reduces reputation (ReputationManager)
-///        c. Suspends or permanently removes VK (VaultKeeperRegistry)
-///        d. Auto-deactivates VK if stake falls below minimum
+///        c. Restricts new business on Major or higher (fixed 72-hour W6 episode)
+///        d. The registry checks the remaining stake at admission, without a ban.
 ///
 /// Only a registered VK's receipt can be disputed, only until the service end it promised
 /// (or the later one its registration was extended to), and only for a file that VK
@@ -174,7 +176,7 @@ interface ICapacityProof_Dispute {
 ///   0 = Warning   (offense 1)        slash 0.5%  rep -50
 ///   1 = Minor     (offense 2–3)      slash 1%    rep -100
 ///   2 = Major     (offense 4–5)      slash 5%    rep -200   temp 72 h
-///   3 = Malicious (offense 6+)       slash 25%   rep -500   permanent removal
+///   3 = Malicious (offense 6+)       slash 25%   rep -500   same 72 h episode
 ///
 /// Anti-abuse
 /// ----------
@@ -316,9 +318,9 @@ contract StorageReceiptDispute {
     mapping(address => uint32) public validDisputeCount;
     /// @notice Timestamp of most recent valid dispute against this VK.
     mapping(address => uint64) public lastValidDisputeAt;
-    /// @notice For MAJOR violations: suspended until this timestamp (0 = not suspended).
+    /// @notice Authoritative W6 admission deadline, independent of registry callback delivery.
     mapping(address => uint64) public suspendedUntil;
-    /// @notice True when VK has been permanently removed (MALICIOUS or stake exhaustion).
+    /// @notice Historical ABI only. New W6 decisions never impose a permanent exclusion.
     mapping(address => bool)   public permanentlySuspended;
 
     // ─── Dispute state ────────────────────────────────────────────────────────
@@ -525,12 +527,16 @@ contract StorageReceiptDispute {
     }
 
     function setVKRegistry(address vkr) external onlyOwner {
+        // The recovery checkpoint belongs to this generation. A different
+        // registry cannot certify a new episode or erase a previous one.
+        if (address(vkRegistry) != address(0) && address(vkRegistry) != vkr) revert InvalidParameters();
         _dependencyUpdated(address(vkRegistry), vkr);
         vkRegistry = IVaultKeeperRegistry_W6(vkr);
     }
 
     /// @notice Set the FileRegistrationSC address for W7 migration-aware and deletion dispute resolution.
     function setFileRegistration(address fr) external onlyOwner {
+        if (address(fileRegistration) != address(0) && address(fileRegistration) != fr) revert InvalidParameters();
         _dependencyUpdated(address(fileRegistration), fr);
         fileRegistration = IFileRegistrationSC_Deletions(fr);
     }
@@ -593,9 +599,9 @@ contract StorageReceiptDispute {
         stalenessThreshold = threshold;
     }
 
-    /// @notice Set the duration of MAJOR-level temporary suspension.
+    /// @notice Retained for deployment compatibility. W6 episodes have one fixed duration.
     function setSuspensionSeconds(uint64 majorSeconds) external onlyOwner {
-        if (majorSeconds < 60) revert InvalidParameters();
+        if (majorSeconds != 72 hours) revert InvalidParameters();
         suspensionSeconds_major = majorSeconds;
     }
 
@@ -1357,42 +1363,33 @@ contract StorageReceiptDispute {
         uint32 count = ++validDisputeCount[vk];
         lastValidDisputeAt[vk] = uint64(block.timestamp);
         (uint8 level, uint256 bps, uint32 points) = _violationParams(count);
-        uint256 registryBudget = (level == VIOLATION_MAJOR ? RESTRICTION_GAS : 0) +
-            (level == VIOLATION_MALICIOUS || address(stakingManager) != address(0) ? RESTRICTION_GAS : 0);
-        Enforcement storage r = _startEnforcement(id, vk, bps, points, level, address(0), registryBudget);
-        if (level == VIOLATION_MAJOR) {
-            uint256 until = block.timestamp + uint256(suspensionSeconds_major);
-            if (until <= type(uint64).max) r.until = uint64(until);
-            else _setState(r, 3, EnforcementState.Unassessed);
+        uint256 registryBudget = level >= VIOLATION_MAJOR ? RESTRICTION_GAS : 0;
+        uint64 until;
+        if (level >= VIOLATION_MAJOR) {
+            until = suspendedUntil[vk];
+            DisputeRecord storage d = disputes[id];
+            // Neither late submission nor repeat delivery starts a new clock.
+            // Eligibility consults this decision before any payment callback.
+            if (until == 0 || (until <= block.timestamp && vkRegistry.hasNewW6Evidence(
+                vk, disputeCommitmentHash[id], d.sectorRoot, d.deadlineIndex, d.partitionIndex
+            ))) {
+                until = uint64(block.timestamp + 72 hours);
+                suspendedUntil[vk] = until;
+            }
         }
-        (bool assessed, uint256 minimum) = _enforceMoney(r, id, bps, address(0));
+        // Reserve M-08 callback budgets after all adjudication reads.
+        Enforcement storage r = _startEnforcement(id, vk, bps, points, level, address(0), registryBudget);
+        r.until = until;
+        _enforceMoney(r, id, bps, address(0));
         _enforceReputation(r, id, level);
-        bool removal;
-        if (level == VIOLATION_MAJOR && r.until != 0) {
-            suspendedUntil[vk] = r.until;
+        if (r.until != 0) {
             _setState(r, 3, EnforcementState.Pending);
             _attemptRestriction(id, 3);
             if (_done(r, 3)) emit VKSuspendedByDispute(vk, r.until, count);
-        } else if (level == VIOLATION_MALICIOUS) {
-            removal = true;
-        }
-        if (!removal && address(r.staking) != address(0)) {
-            if (!assessed) _setState(r, 4, EnforcementState.Unassessed);
-            else {
-                try this.executeRestriction{gas: 80000}(id, 2) returns (uint256 remaining) {
-                    removal = minimum > 0 && remaining < minimum;
-                } catch { _setState(r, 4, EnforcementState.Unassessed); }
-            }
-        }
-        if (removal) {
-            permanentlySuspended[vk] = true; // Existing decision only; not an M-06 policy change.
-            _setState(r, 4, EnforcementState.Pending);
-            _attemptRestriction(id, 4);
-            if (_done(r, 4)) emit VKPermanentlyRemovedByDispute(vk, count);
         }
         _finishEnforcement(id, r);
         emit W6EnforcementApplied(id, vk, level, _done(r, 0) ? r.directAmount : 0,
-            _done(r, 2) ? points : 0, count, _done(r, 3) ? r.until : 0, _done(r, 4));
+            _done(r, 2) ? points : 0, count, _done(r, 3) ? r.until : 0, false);
     }
 
     function _lightEnforcement(bytes32 id, address vk, uint256 bps, uint32 points, address recipient)
@@ -1431,17 +1428,16 @@ contract StorageReceiptDispute {
     }
 
     function _enforceMoney(Enforcement storage r, bytes32 id, uint256 bps, address recipient)
-        private returns (bool assessed, uint256 minimum)
+        private
     {
-        if (address(r.staking) == address(0)) return (true, 0);
+        if (address(r.staking) == address(0)) return;
         uint256 compBps = doCompensationBps;
         try this.executeFinancial{gas: MONEY_GAS}(id, bps, compBps, recipient)
-            returns (uint32 states, uint256 direct, uint256 compensation, uint256 minS, bytes32 basis) {
+            returns (uint32 states, uint256 direct, uint256 compensation, uint256, bytes32 basis) {
             r.states = (r.states & ~uint32(255)) | (states & 255);
             r.directAmount = direct;
             r.compensationAmount = compensation;
             r.context = keccak256(abi.encode(r.context, basis));
-            return (true, minS);
         } catch {
             _setState(r, 0, bps == 0 ? EnforcementState.Skipped : EnforcementState.Unassessed);
             if (recipient != address(0) && compBps > 0) _setState(r, 1, EnforcementState.Unassessed);
@@ -1509,7 +1505,6 @@ contract StorageReceiptDispute {
 
     function executeRestriction(bytes32 id, uint8 action) external enforcementSelf returns (uint256 remaining) {
         Enforcement storage r = _enforcement[id];
-        if (action == 2) return r.staking.stakeOf(r.vk);
 
         if (action == 3 && r.until <= block.timestamp) {
             _setState(r, action, EnforcementState.Expired);
