@@ -9,7 +9,7 @@ import { deployDkgRecovery, requireRecoveryDeployment } from './lib/dkg_recovery
 import { deploymentBudget,guardSignedDeploymentBroadcast } from './lib/deployment_budget.js';
 import { configureDeploymentSigner } from './lib/deployment_signer.js';
 import { requireGovernanceContracts, resolveGovernance } from './lib/deployment_profile.js';
-import { resolvePenalties } from './lib/penalty_config.js';
+import { resolvePenalties, verifyPenaltyLevels } from './lib/penalty_config.js';
 import { acceptanceBatch, operationId, scheduleAcceptance, startHandover } from './lib/governance_handover.js';
 import { deployVerifierRouter, registerDeployment, requireBoundRouter } from './lib/phase2_infrastructure.js';
 import { requireCanonicalDeploymentArtifacts, validateDeploymentBindings } from './lib/deployment_bindings.js';
@@ -476,9 +476,10 @@ async function main() {
   // VERIFIED_DKG_COMPLAINT_SLASH_WEI — fined per verified DKG complaint (default 0.001 FTU), to the
   //                                    treasury, counted toward the same complaint's penalty points.
   // The wrong-proof slash rates (WRONG_PROOF_SLASH_BPS, WRONG_PROOF_SUSPEND_SLASH_BPS, below) are
-  // checked here too: at most 5,000 basis points each, the suspension rate not below the slash rate.
+  // checked here with the W6 point levels before the first transaction.
   const {
     missedEpochPenaltyWei, verifiedDkgComplaintSlashWei, wrongProofSlashBps, wrongProofSuspendSlashBps,
+    wrongProofRepThreshold, wrongProofSlashThreshold, wrongProofSuspendThreshold, wrongProofSuspendSeconds, w6Points,
   } = resolvePenalties(process.env, { minGuardianStake });
   const blockchainDir = process.cwd();
   const repoRoot = resolveRepoRoot(blockchainDir);
@@ -577,10 +578,6 @@ async function main() {
   // WRONG_PROOF_SLASH_BPS         — basis points of stake slashed at slash level (default 50 = 0.5%; read above)
   // WRONG_PROOF_SUSPEND_SLASH_BPS — basis points of stake slashed at suspend level (default 200 = 2%; read above)
   // WRONG_PROOF_SUSPEND_SECONDS   — suspension duration in seconds (default 86400 = 24h)
-  const wrongProofRepThreshold     = parseInt(process.env.WRONG_PROOF_REP_THRESHOLD     || "3");
-  const wrongProofSlashThreshold   = parseInt(process.env.WRONG_PROOF_SLASH_THRESHOLD   || "6");
-  const wrongProofSuspendThreshold = parseInt(process.env.WRONG_PROOF_SUSPEND_THRESHOLD || "10");
-  const wrongProofSuspendSeconds   = parseInt(process.env.WRONG_PROOF_SUSPEND_SECONDS   || "86400");
   const storageRegistrationTimeoutSeconds = parseInt(
     process.env.STORAGE_REGISTRATION_TIMEOUT_SECONDS || "600",
   );
@@ -685,10 +682,7 @@ async function main() {
     maxReputation:          parseInt(process.env.REP_MAX_REPUTATION       || "10000"),
     seriousPenaltyThreshold: parseInt(process.env.REP_SERIOUS_THRESHOLD  || "20"),
     proofSuccessDelta:      parseInt(process.env.REP_PROOF_SUCCESS_DELTA  || "1"),
-    penaltyWarning:         parseInt(process.env.REP_PENALTY_WARNING      || "50"),
-    penaltyMinor:           parseInt(process.env.REP_PENALTY_MINOR        || "100"),
-    penaltyMajor:           parseInt(process.env.REP_PENALTY_MAJOR        || "200"),
-    penaltyMalicious:       parseInt(process.env.REP_PENALTY_MALICIOUS    || "500"),
+    ...w6Points,
   };
 
   // The timelock comes first. In the local profile it is also the protocol treasury, and
@@ -1504,6 +1498,10 @@ async function main() {
     await (await storageProof.setWrongProofSlashParams(
       wrongProofSlashBps, wrongProofSuspendSlashBps, wrongProofSuspendSeconds
     )).wait();
+    await verifyPenaltyLevels(storageProof, {
+      wrongProofRepThreshold, wrongProofSlashThreshold, wrongProofSuspendThreshold,
+      wrongProofSlashBps, wrongProofSuspendSlashBps, wrongProofSuspendSeconds,
+    });
     console.log(
       "StorageProofSC wrong-proof slash params set: slashBps=", wrongProofSlashBps,
       "suspendSlashBps=", wrongProofSuspendSlashBps, "suspendSeconds=", wrongProofSuspendSeconds
@@ -1810,6 +1808,13 @@ async function main() {
         repConfig.penaltyMajor,
         repConfig.penaltyMalicious,
       )).wait();
+      await verifyPenaltyLevels(receiptDispute, {
+        slashBps_warning: 50, slashBps_minor: 100, slashBps_major: 500, slashBps_malicious: 2500,
+        repPenalty_warning: w6Points.penaltyWarning, repPenalty_minor: w6Points.penaltyMinor,
+        repPenalty_major: w6Points.penaltyMajor, repPenalty_malicious: w6Points.penaltyMalicious,
+        delSlashBps_warning: 25, delSlashBps_minor: 50, delRepPenalty_warning: 25, delRepPenalty_minor: 50,
+        delOffenseThreshold_minor: 3,
+      });
       console.log("StorageReceiptDispute rep penalties set:",
         `warning=${repConfig.penaltyWarning}`,
         `minor=${repConfig.penaltyMinor}`,
@@ -2396,6 +2401,7 @@ async function main() {
       minimumGuardianStakeWei: minGuardianStake.toString(),
       missedEpochPenaltyWei: missedEpochPenaltyWei.toString(),
       verifiedDkgComplaintSlashWei: verifiedDkgComplaintSlashWei.toString(),
+      w6Points, wrongProofSlashBps, wrongProofSuspendSlashBps,
       suToWeiRate: suToWeiRate.toString(),
       fixedGasPriceWei: fixedGasPriceWei.toString(),
       rewardPrices: {
