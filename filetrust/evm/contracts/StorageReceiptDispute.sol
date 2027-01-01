@@ -570,11 +570,22 @@ contract StorageReceiptDispute {
         offenseThreshold_malicious = malicious;
     }
 
-    /// @notice Adjust stake slash basis points. Max 5000 (50%) per level.
+    // Each level may range from half its published default (rounded up) to full.
+    // Adjacent ranges never overlap except at their endpoints, so neither
+    // component can decrease. Where both can tie, check the other setter too.
+    function _checkLevel(uint256 value, uint256 ceiling) private pure {
+        if (value < (ceiling + 1) / 2 || value > ceiling) revert InvalidParameters();
+    }
+
+    /// @notice Adjust W6 direct penalties in basis points.
     function setSlashParams(
         uint256 bpsWarning, uint256 bpsMinor, uint256 bpsMajor, uint256 bpsMalicious
     ) external onlyOwner {
-        if (bpsMalicious > 5000) revert InvalidParameters();
+        _checkLevel(bpsWarning, 50);
+        _checkLevel(bpsMinor, 100);
+        _checkLevel(bpsMajor, 500);
+        _checkLevel(bpsMalicious, 2500);
+        if (bpsWarning == bpsMinor && repPenalty_warning == repPenalty_minor) revert InvalidParameters();
         slashBps_warning   = bpsWarning;
         slashBps_minor     = bpsMinor;
         slashBps_major     = bpsMajor;
@@ -585,6 +596,11 @@ contract StorageReceiptDispute {
     function setRepPenalties(
         uint32 warning, uint32 minor, uint32 major, uint32 malicious
     ) external onlyOwner {
+        _checkLevel(warning, 50);
+        _checkLevel(minor, 100);
+        _checkLevel(major, 200);
+        _checkLevel(malicious, 500);
+        if (warning == minor && slashBps_warning == slashBps_minor) revert InvalidParameters();
         repPenalty_warning   = warning;
         repPenalty_minor     = minor;
         repPenalty_major     = major;
@@ -613,7 +629,11 @@ contract StorageReceiptDispute {
         uint32  repMinor,
         uint32  offenseThresholdMinor
     ) external onlyOwner {
-        if (bpsMinor > 500 || offenseThresholdMinor < 2) revert InvalidParameters();
+        _checkLevel(bpsWarning, 25);
+        _checkLevel(bpsMinor, 50);
+        _checkLevel(repWarning, 25);
+        _checkLevel(repMinor, 50);
+        if (offenseThresholdMinor < 2 || (bpsWarning == bpsMinor && repWarning == repMinor)) revert InvalidParameters();
         delSlashBps_warning      = bpsWarning;
         delSlashBps_minor        = bpsMinor;
         delRepPenalty_warning    = repWarning;

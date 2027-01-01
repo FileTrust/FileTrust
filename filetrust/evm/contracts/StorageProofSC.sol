@@ -478,13 +478,13 @@ contract StorageProofSC {
     }
 
     /// @notice Configure slash basis points and suspension duration for wrong proofs.
-    ///         Neither rate may be above 5,000 basis points: one wrong proof never takes
-    ///         more than half the stake.
+    ///         Non-overlapping half-to-full ranges keep suspension strictly more severe.
     /// @param slashBps        Basis points of stake slashed at slash level (e.g. 50 = 0.5%).
     /// @param suspendSlashBps Basis points of stake slashed at suspend level (e.g. 200 = 2%).
     /// @param suspendSeconds  Duration of a suspension in seconds.
     function setWrongProofSlashParams(uint16 slashBps, uint16 suspendSlashBps, uint64 suspendSeconds) external onlyOwner {
-        if (suspendSlashBps < slashBps || suspendSlashBps > 5000) revert StorageProofInvariant(10);
+        if (slashBps < 25 || slashBps > 50 || suspendSlashBps < 100 || suspendSlashBps > 200)
+            revert StorageProofInvariant(10);
         wrongProofSlashBps        = slashBps;
         wrongProofSuspendSlashBps = suspendSlashBps;
         wrongProofSuspendSeconds  = suspendSeconds;
